@@ -1,0 +1,79 @@
+name: TrustVault Security & E2E CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  security-and-e2e:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: trustvault_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      NODE_ENV: test
+      PORT: 4000
+      TRUST_PROXY: 1
+      CLIENT_ORIGIN: http://localhost:5173
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/trustvault_ci?schema=public
+      SESSION_SECRET: ci-super-secret-key-at-least-32-characters-long
+      SESSION_TTL_HOURS: 24
+      COOKIE_NAME: tv_session
+      COOKIE_SAME_SITE: lax
+      COOKIE_SECURE: false
+      ADMIN_NAME: TrustVault CI Admin
+      ADMIN_EMAIL: admin@trustvault.ci
+      ADMIN_PASSWORD: CiAdmin!Strong#Password2026
+      STORAGE_PROVIDER: local
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          npm --prefix server ci
+          npm --prefix client ci
+          npm ci
+
+      - name: Run database migrations & seed admin
+        working-directory: server
+        run: |
+          npx prisma migrate deploy
+          npx prisma generate
+          npm run seed:admin
+
+      - name: Typecheck & build backend and frontend
+        run: |
+          npm --prefix server run typecheck
+          npm run build
+
+      - name: Run adversarial security suite (18+ tests)
+        run: npm --prefix server run test
+
+      - name: Verify audit hash chain via CLI
+        run: npm --prefix server run audit:verify
+
+      - name: Install Playwright Chromium & run E2E tests
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e

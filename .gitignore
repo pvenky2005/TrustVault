@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment variables (NEVER commit secrets)
+.env
+.env.local
+.env.*.local
+server/.env
+client/.env
+
+# Build outputs
+dist/
+build/
+**/dist/
+**/build/
+*.tsbuildinfo
+
+# Testing & logs
+coverage/
+**/coverage/
+playwright-report/
+test-results/
+*.log
+npm-debug.log*
+
+# Local private test storage (dev/test only)
+.local-storage/
+**/.local-storage/
+server/.local-storage/
+server/tmp-storage/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

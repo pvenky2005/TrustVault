@@ -1,0 +1,118 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum SharePermission {
+  VIEW
+  DOWNLOAD
+}
+
+enum AuditAction {
+  LOGIN
+  UPLOAD
+  SHARE
+  REVOKE
+  VIEW
+  DOWNLOAD
+  DELETE
+  ACCOUNT_SUSPEND
+  ACCOUNT_ACTIVATE
+}
+
+model User {
+  id             String          @id @default(uuid()) @db.Uuid
+  name           String
+  email          String          @unique
+  passwordHash   String
+  role           Role            @default(USER)
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  documents      Document[]
+  ownedShares    DocumentShare[] @relation("OwnedShares")
+  receivedShares DocumentShare[] @relation("ReceivedShares")
+  sessions       Session[]
+  auditLogs      AuditLog[]
+
+  @@index([email])
+}
+
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  tokenHash  String   @unique @db.Char(64)
+  csrfSecret String
+  data       Json     @default("{}")
+  ipAddress  String?
+  userAgent  String?
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Document {
+  id               String          @id @default(uuid()) @db.Uuid
+  ownerId          String          @db.Uuid
+  originalFileName String
+  storedFileName   String
+  mimeType         String
+  fileSize         Int
+  storageKey       String          @unique
+  contentSha256    String          @default("0000000000000000000000000000000000000000000000000000000000000000") @db.Char(64)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  owner            User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  shares           DocumentShare[]
+
+  @@index([ownerId, createdAt])
+}
+
+model DocumentShare {
+  id               String          @id @default(uuid()) @db.Uuid
+  documentId       String          @db.Uuid
+  ownerId          String          @db.Uuid
+  sharedWithUserId String          @db.Uuid
+  permission       SharePermission
+  createdAt        DateTime        @default(now())
+  expiresAt        DateTime?
+  revokedAt        DateTime?
+  document         Document        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  owner            User            @relation("OwnedShares", fields: [ownerId], references: [id], onDelete: Cascade)
+  sharedWithUser   User            @relation("ReceivedShares", fields: [sharedWithUserId], references: [id], onDelete: Cascade)
+
+  @@index([documentId, sharedWithUserId, revokedAt])
+  @@index([sharedWithUserId, revokedAt])
+  @@index([expiresAt])
+  @@index([ownerId])
+}
+
+model AuditLog {
+  id           String      @id @default(uuid()) @db.Uuid
+  sequence     BigInt      @unique @default(autoincrement())
+  actorId      String      @db.Uuid
+  action       AuditAction
+  documentId   String?     @db.Uuid
+  metadata     Json        @default("{}")
+  timestamp    DateTime    @default(now())
+  previousHash String      @db.Char(64)
+  currentHash  String      @unique @db.Char(64)
+  actor        User        @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([actorId, timestamp])
+  @@index([documentId, timestamp])
+  @@index([action, timestamp])
+}
