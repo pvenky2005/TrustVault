@@ -9,6 +9,7 @@ import {
   registerHandler,
   revokeOtherSessionsHandler,
   revokeSessionHandler,
+  sessionStatusHandler,
   updateProfileHandler,
 } from '../controllers/auth.controller.js';
 import { csrfProtection, requireAuth } from '../middleware/auth.js';
@@ -18,6 +19,7 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 export const authRouter = Router();
 
 authRouter.get('/csrf', getCsrfTokenHandler);
+authRouter.get('/session', asyncHandler(sessionStatusHandler));
 authRouter.post('/register', authRateLimiter, csrfProtection, asyncHandler(registerHandler));
 authRouter.post('/login', authRateLimiter, csrfProtection, asyncHandler(loginHandler));
 authRouter.post('/logout', csrfProtection, asyncHandler(logoutHandler));

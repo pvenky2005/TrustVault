@@ -35,6 +35,32 @@ export function getCsrfTokenHandler(req: Request, res: Response): void {
   res.json({ csrfToken });
 }
 
+export async function sessionStatusHandler(req: Request, res: Response): Promise<void> {
+  if (!req.user || !req.session) {
+    res.json({
+      authenticated: false,
+      user: null,
+      session: null,
+      profileStats: null,
+      csrfToken: createPreAuthCsrfToken(),
+    });
+    return;
+  }
+
+  const { user, activeSessionsCount, profileStats } = await getAccountProfileSummary(req.user.id);
+  res.json({
+    authenticated: true,
+    user,
+    session: {
+      id: req.session.id,
+      expiresAt: req.session.expiresAt,
+      activeSessionsCount,
+    },
+    profileStats,
+    csrfToken: deriveSessionCsrfToken(req.session.id, req.session.csrfSecret),
+  });
+}
+
 export async function registerHandler(req: Request, res: Response): Promise<void> {
   const input = registerSchema.parse(req.body);
   const user = await registerUser(input);

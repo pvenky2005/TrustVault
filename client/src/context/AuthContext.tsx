@@ -1,5 +1,5 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useState } from 'react';
-import { api, refreshCsrfToken, setCsrfToken } from '../services/api';
+import { api, getCsrfToken, refreshCsrfToken, setCsrfToken } from '../services/api';
 
 export type UserRole = 'USER' | 'ADMIN';
 
@@ -54,11 +54,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refreshUser = useCallback(async () => {
     try {
       const res = await api.get<{
-        user: AuthUser;
-        session: SessionInfo;
-        profileStats?: ProfileStats;
+        authenticated: boolean;
+        user: AuthUser | null;
+        session: SessionInfo | null;
+        profileStats: ProfileStats | null;
         csrfToken: string;
-      }>('/auth/me');
+      }>('/auth/session');
       setUser(res.data.user);
       setSession(res.data.session);
       setProfileStats(res.data.profileStats ?? null);
@@ -78,7 +79,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refreshUser]);
 
   const login = async (email: string, password: string): Promise<AuthUser> => {
-    await refreshCsrfToken();
+    if (!getCsrfToken()) {
+      await refreshCsrfToken();
+    }
     const res = await api.post<{
       user: AuthUser;
       session: SessionInfo;
@@ -98,7 +101,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     password: string;
     confirmPassword: string;
   }) => {
-    await refreshCsrfToken();
+    if (!getCsrfToken()) {
+      await refreshCsrfToken();
+    }
     await api.post('/auth/register', payload);
   };
 
