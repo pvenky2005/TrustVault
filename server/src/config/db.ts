@@ -126,11 +126,23 @@ export async function getMongoClient(): Promise<MongoClient> {
       serverSelectionTimeoutMS: 30000,
       connectTimeoutMS: 30000,
       socketTimeoutMS: 45000,
+      family: 4,
     });
-    connectPromise = client.connect().then((connected) => {
-      clientInstance = connected;
-      return connected;
-    });
+    connectPromise = client
+      .connect()
+      .then((connected) => {
+        clientInstance = connected;
+        return connected;
+      })
+      .catch((err) => {
+        connectPromise = null;
+        if (err instanceof Error && err.message.includes('tlsv1 alert internal error')) {
+          console.error(
+            'MongoDB Atlas rejected the TLS handshake (SSL alert 80). Verify MongoDB Atlas -> Network Access allows Render outbound IPs (e.g. 0.0.0.0/0).'
+          );
+        }
+        throw err;
+      });
   }
   return connectPromise;
 }

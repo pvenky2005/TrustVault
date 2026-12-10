@@ -2,6 +2,9 @@
   "name": "vaultsecure-server",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "22.x"
+  },
   "description": "VaultSecure backend API with RBAC, private R2 storage, and tamper-evident audit logging",
   "type": "module",
   "scripts": {
