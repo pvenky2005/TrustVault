@@ -79,13 +79,13 @@
 - **Automated test proving the protection**: Upload hardening test rejecting `xss.html` in `server/tests/security.test.ts`.
 - **Remaining limitations**: PDFs rendered inside an iframe depend on the browser's built-in PDF viewer security; CSP `sandbox` on the preview response restricts script execution in supported browsers, though keeping browsers patched remains essential.
 
-## 8. SQL Injection
-- **Threat description**: Attacker supplies SQL metacharacters in email, search, pagination, or UUID parameters to manipulate database queries or bypass authorization.
-- **Potential impact**: Unauthorized data extraction, authentication bypass, or database corruption.
-- **Security control implemented**: All application queries use Prisma ORM's parameterized query builder or tagged template `$queryRaw` / `$executeRaw` (which bind parameters safely). All inputs and UUID route parameters are validated via Zod before database calls.
-- **Relevant backend implementation**: `server/src/services/*.ts`, `server/src/validators/*.ts`.
-- **Automated test proving the protection**: Search/UUID validation and strict parameterized queries exercised across `server/tests/security.test.ts`.
-- **Remaining limitations**: Future developers introducing `$queryRawUnsafe` or string-concatenated SQL could reintroduce SQLi; prohibited by code conventions.
+## 8. NoSQL / MongoDB Injection
+- **Threat description**: Attacker supplies MongoDB operator objects (e.g., `{"$ne": null}`, `{"$gt": ""}`) or regex injection in email, search, pagination, or ID parameters to bypass queries or cause ReDoS.
+- **Potential impact**: Unauthorized data extraction, authentication bypass, or service degradation.
+- **Security control implemented**: All request payloads and route parameters are strictly typed and validated via Zod schemas (`z.string()`, `objectIdSchema` 24-hex regex) before touching MongoDB, preventing arbitrary `$` operator objects from entering filters. Search strings are escaped via `escapeRegex()`.
+- **Relevant backend implementation**: `server/src/validators/*.ts`, `server/src/services/*.ts`, `server/src/config/db.ts`.
+- **Automated test proving the protection**: Input/ObjectId validation exercised across `server/tests/security.test.ts`.
+- **Remaining limitations**: Future developers passing unvalidated `req.body` or `req.query` objects directly into MongoDB `find()` filters could reintroduce operator injection; prohibited by Zod validation rules.
 
 ## 9. Malicious File Uploads
 - **Threat description**: Attacker uploads executables (`.exe`, `.sh`), HTML/JS scripts, oversized payloads (DoS), or renames an executable to `invoice.pdf` with a spoofed `Content-Type`.
@@ -116,13 +116,13 @@
 - **Potential impact**: Undetected breach or falsified compliance/forensic history.
 - **Security control implemented**:
   1. No `UPDATE` or `DELETE` audit API endpoints exist.
-  2. PostgreSQL triggers (`audit_log_prevent_update_delete` and `audit_log_prevent_truncate`) reject any SQL `UPDATE`, `DELETE`, or `TRUNCATE` on `"AuditLog"` at the database engine level (`ERRCODE = '42501'`).
+  2. Application-layer append-only `Proxy` in `server/src/config/db.ts` (`wrapAppendOnlyAuditCollection`) rejects all `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany`, `findOneAndUpdate`, `findOneAndDelete`, and `drop` calls on `AuditLog`.
   3. Every entry computes a SHA-256 chain hash over `previousHash | actorId | action | documentId | timestampISO | canonicalJson(metadata)` starting from `GENESIS_HASH`.
-  4. `verifyAuditChain()` walks all rows in monotonic `sequence` order and detects any linkage break or payload modification.
-  5. `AuditLog.documentId` has no cascading FK to `Document`, so deleting a document preserves all historical audit rows untouched.
-- **Relevant backend implementation**: `server/prisma/migrations/20261209174053_init/migration.sql`, `server/src/services/audit.service.ts`.
-- **Automated test proving the protection**: `TEST 12` (DB rejects `UPDATE`), `TEST 13` (DB rejects `DELETE`), `TEST 14` (completeness + `verifyAuditChain()`) in `server/tests/security.test.ts`.
-- **Remaining limitations (Critical Trust Boundary)**: A hash chain and PostgreSQL triggers prevent application-layer tampering and detect partial row modifications, **but they cannot prevent a privileged database superuser/DBA** from disabling triggers, rewriting the entire `AuditLog` table, and recomputing a new valid hash chain from genesis. External WORM/immutable log shipping or periodic external hash anchoring would be needed to defeat a malicious DBA.
+  4. `verifyAuditChain()` walks all entries in monotonic `sequence` order and detects any linkage break or payload modification.
+  5. Deleting a `Document` never deletes or mutates `AuditLog` entries.
+- **Relevant backend implementation**: `server/src/config/db.ts`, `server/src/services/audit.service.ts`.
+- **Automated test proving the protection**: `TEST 12` (`updateOne` rejected), `TEST 13` (`deleteOne` rejected), `TEST 14` (completeness + `verifyAuditChain()`) in `server/tests/security.test.ts`.
+- **Remaining limitations (Critical Trust Boundary)**: Because MongoDB does not have SQL `BEFORE UPDATE OR DELETE` triggers, database-engine-level immutability depends on configuring a least-privilege MongoDB Atlas custom role for the production connection string (`insert` + `find` only on `AuditLog`). Furthermore, a privileged Atlas administrator can still rewrite the entire `AuditLog` collection and recompute a valid hash chain; external WORM log shipping or external hash anchoring is required to defeat a malicious DBA.
 
 ## 12. Concurrent Access and Race Conditions
 - **Threat description**:
@@ -131,10 +131,10 @@
   3. Access requests race against revocation.
 - **Potential impact**: Broken hash chain, duplicate shares bypassing revocation of one record, or stale access after revocation.
 - **Security control implemented**:
-  1. `recordAuditEvent` acquires a transaction-scoped PostgreSQL advisory lock (`pg_advisory_xact_lock(98421001)`) inside `prisma.$transaction` before reading the tail hash and inserting.
-  2. `DocumentShare_active_unique` partial unique index (`WHERE "revokedAt" IS NULL`) enforces uniqueness at the PostgreSQL level even under concurrent requests.
-  3. `revokeDocumentShare` commits `revokedAt` + `REVOKE` audit atomically; `authorizeDocumentAccess` always performs a fresh DB read per request.
-- **Relevant backend implementation**: `server/src/services/audit.service.ts`, `server/src/services/share.service.ts`, `server/prisma/migrations/20261209174053_init/migration.sql`.
+  1. `recordAuditEvent` updates the singleton `AuditCounter` (`_id: "audit_chain_head"`) inside `runTransaction` (`session.withTransaction` with majority read/write concern), acquiring an exclusive WiredTiger document lock and automatically retrying transient `WriteConflict` errors.
+  2. `DocumentShare_active_unique` partial unique index (`partialFilterExpression: { revokedAt: { $type: 'null' } }`) enforces uniqueness at the MongoDB engine level even under concurrent requests.
+  3. `revokeDocumentShare` commits `revokedAt` + `REVOKE` audit atomically; `authorizeDocumentAccess` always performs a fresh MongoDB read per request.
+- **Relevant backend implementation**: `server/src/services/audit.service.ts`, `server/src/services/share.service.ts`, `server/src/config/db.ts`.
 - **Automated test proving the protection**: `TEST 18` (duplicate active share `409`, post-revocation parallel access denial, parallel audit writes preserving chain validity) in `server/tests/security.test.ts`.
 - **Remaining limitations**: Under `READ COMMITTED`, a request that reads an active share *before* revocation commits can still stream that single response, whereas every request starting after revocation commits is immediately denied.
 

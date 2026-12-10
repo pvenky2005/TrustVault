@@ -1,58 +1,55 @@
-import { Document, DocumentShare, Role, SharePermission } from '@prisma/client';
-import { z } from 'zod';
-import { prisma } from '../config/prisma.js';
+import {
+  DocumentDoc,
+  DocumentShareDoc,
+  getCollections,
+  isValidObjectId,
+  Role,
+  SharePermission,
+  toObjectId,
+} from '../config/db.js';
 import { ForbiddenError, NotFoundError, UnauthorizedError } from '../utils/errors.js';
 
 export type DocumentAccessAction = 'VIEW' | 'DOWNLOAD' | 'MANAGE';
 
 export interface DocumentAuthorizationResult {
-  document: Document & {
+  document: DocumentDoc & {
+    id: string;
     owner: { id: string; name: string; email: string };
   };
   accessType: 'OWNER' | 'ADMIN' | 'SHARED';
   effectivePermission: 'OWNER' | 'ADMIN' | 'VIEW' | 'DOWNLOAD';
-  share: DocumentShare | null;
+  share: DocumentShareDoc | null;
 }
-
-const uuidSchema = z.string().uuid();
 
 /**
  * Centralized server-side authorization check.
- * Queries PostgreSQL directly on every request with zero permission caching,
- * using parallelized lookup + single share join for minimal latency.
+ * Queries MongoDB directly on every request with zero permission caching,
+ * using parallelized lookups for minimal latency.
  */
 export async function authorizeDocumentAccess(
   userId: string,
   documentId: string,
   requiredPermission: DocumentAccessAction
 ): Promise<DocumentAuthorizationResult> {
-  if (!userId || !uuidSchema.safeParse(userId).success) {
+  if (!userId || !isValidObjectId(userId)) {
     throw new UnauthorizedError('Authentication required');
   }
 
-  if (!documentId || !uuidSchema.safeParse(documentId).success) {
+  if (!documentId || !isValidObjectId(documentId)) {
     throw new NotFoundError('Document not found');
   }
 
-  const [user, documentWithShare] = await Promise.all([
-    prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, role: true, isActive: true },
-    }),
-    prisma.document.findUnique({
-      where: { id: documentId },
-      include: {
-        owner: {
-          select: { id: true, name: true, email: true },
-        },
-        shares: {
-          where: {
-            sharedWithUserId: userId,
-            revokedAt: null,
-          },
-          take: 1,
-        },
-      },
+  const userOid = toObjectId(userId);
+  const docOid = toObjectId(documentId);
+  const cols = await getCollections();
+
+  const [user, document, activeShare] = await Promise.all([
+    cols.users.findOne({ _id: userOid }, { projection: { role: 1, isActive: 1 } }),
+    cols.documents.findOne({ _id: docOid }),
+    cols.documentShares.findOne({
+      documentId: docOid,
+      sharedWithUserId: userOid,
+      revokedAt: null,
     }),
   ]);
 
@@ -64,15 +61,28 @@ export async function authorizeDocumentAccess(
     throw new ForbiddenError('Account is suspended');
   }
 
-  if (!documentWithShare) {
+  if (!document) {
     throw new NotFoundError('Document not found');
   }
 
-  const { shares, ...document } = documentWithShare;
+  const owner = await cols.users.findOne(
+    { _id: document.ownerId },
+    { projection: { name: 1, email: 1 } }
+  );
 
-  if (document.ownerId === user.id) {
+  const enrichedDocument = {
+    ...document,
+    id: document._id.toHexString(),
+    owner: {
+      id: document.ownerId.toHexString(),
+      name: owner?.name ?? 'Unknown',
+      email: owner?.email ?? 'unknown',
+    },
+  };
+
+  if (document.ownerId.equals(userOid)) {
     return {
-      document,
+      document: enrichedDocument,
       accessType: 'OWNER',
       effectivePermission: 'OWNER',
       share: null,
@@ -81,7 +91,7 @@ export async function authorizeDocumentAccess(
 
   if (user.role === Role.ADMIN) {
     return {
-      document,
+      document: enrichedDocument,
       accessType: 'ADMIN',
       effectivePermission: 'ADMIN',
       share: null,
@@ -91,8 +101,6 @@ export async function authorizeDocumentAccess(
   if (requiredPermission === 'MANAGE') {
     throw new ForbiddenError('Only the document owner or an administrator can manage this document');
   }
-
-  const activeShare = shares[0] ?? null;
 
   if (!activeShare) {
     throw new ForbiddenError('You do not have permission to access this document');
@@ -107,7 +115,7 @@ export async function authorizeDocumentAccess(
   }
 
   return {
-    document,
+    document: enrichedDocument,
     accessType: 'SHARED',
     effectivePermission: activeShare.permission,
     share: activeShare,

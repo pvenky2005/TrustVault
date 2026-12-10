@@ -85,3 +85,21 @@ This document records the real, honest history of AI-assisted design, code gener
 
 - Renamed application branding, package names (`vaultsecure-monorepo`, `vaultsecure-server`, `vaultsecure-client`), health-check service ID (`vaultsecure-api`), audit export filenames (`vaultsecure-audit-*`), CI workflow, tests, and documentation to **VaultSecure**.
 - Preserved `GENESIS_HASH` input (`TRUSTVAULT_AUDIT_GENESIS_V1`) in `server/src/services/audit.service.ts` to maintain backward hash-chain compatibility with existing PostgreSQL `AuditLog` entries.
+
+---
+
+## Database Migration: PostgreSQL & Prisma → Native MongoDB Atlas
+
+### Changes Made
+- Removed `prisma`, `@prisma/client`, `server/prisma/`, and all PostgreSQL references across codebase, `render.yaml`, and `.github/workflows/ci.yml`.
+- Installed official `mongodb` Node.js driver and implemented `server/src/config/db.ts` (`MongoClient` singleton, majority read/write concern transactions, `ensureMongoIndexes()` including partial unique index `DocumentShare_active_unique`, and `wrapAppendOnlyAuditCollection` Proxy blocking `update*`/`delete*`/`replace*`/`drop` on `AuditLog`).
+- Migrated all services, middleware, scripts (`setupMongo.ts`, `seedAdmin.ts`, `verifyAudit.ts`), and `server/tests/security.test.ts` to native MongoDB `ObjectId` and `ClientSession` transactions.
+
+### Issues Discovered & Fixed During MongoDB Atlas Verification
+1. **Prisma MongoDB `revokedAt: null` Omission & Interactive Transaction Timeouts**:
+   - Initially tested Prisma's MongoDB connector, which suffered from omitted optional fields not matching `revokedAt: null` and 5s interactive transaction timeouts over remote Atlas RTT.
+   - Switching to the native `mongodb` driver eliminated Prisma engine overhead and let `session.withTransaction` handle `WriteConflict` retries natively.
+2. **Atlas Initial Heartbeat Timeout**:
+   - `ensureMongoIndexes()` initially timed out on `serverSelectionTimeoutMS: 10000`. Increased `MongoClient` timeouts (`serverSelectionTimeoutMS: 30000`, `connectTimeoutMS: 30000`, `socketTimeoutMS: 45000`).
+3. **Verification**:
+   - Ran `npm --prefix server run db:setup`, `npm --prefix server run test` (23/23 passed), `npm --prefix server run audit:verify` (`115/115` entries verified), and `npm run test:e2e` (1/1 passed) against live MongoDB Atlas.

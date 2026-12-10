@@ -1,11 +1,22 @@
 import crypto from 'node:crypto';
-import { AuditAction, Prisma } from '@prisma/client';
-import { prisma } from '../config/prisma.js';
+import { Filter, ObjectId } from 'mongodb';
+import {
+  AuditAction,
+  DocumentDoc,
+  DocumentShareDoc,
+  getCollections,
+  runTransaction,
+  toObjectId,
+} from '../config/db.js';
 import { sha256BufferHex, sha256StreamHex } from '../utils/crypto.js';
 import { validateUploadedFile } from '../utils/fileValidation.js';
 import { recordAuditEvent } from './audit.service.js';
 import { authorizeDocumentAccess } from './authorization.service.js';
 import { storageProvider } from './storage.service.js';
+
+function escapeRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export async function uploadDocument(params: {
   ownerId: string;
@@ -13,10 +24,11 @@ export async function uploadDocument(params: {
 }) {
   const { safeOriginalName, extension, canonicalMimeType } = validateUploadedFile(params.file);
 
-  const documentId = crypto.randomUUID();
   const storedFileName = `${crypto.randomUUID()}${extension}`;
   const storageKey = `documents/${crypto.randomUUID()}${extension}`;
   const contentSha256 = sha256BufferHex(params.file.buffer);
+  const cols = await getCollections();
+  const ownerOid = toObjectId(params.ownerId);
 
   await storageProvider.putObject({
     key: storageKey,
@@ -25,47 +37,47 @@ export async function uploadDocument(params: {
   });
 
   try {
-    const document = await prisma.$transaction(async (tx) => {
-      const created = await tx.document.create({
-        data: {
-          id: documentId,
-          ownerId: params.ownerId,
-          originalFileName: safeOriginalName,
-          storedFileName,
-          mimeType: canonicalMimeType,
-          fileSize: params.file.size,
-          storageKey,
-          contentSha256,
-        },
-      });
+    const now = new Date();
+    const docRecord: DocumentDoc = {
+      _id: new ObjectId(),
+      ownerId: ownerOid,
+      originalFileName: safeOriginalName,
+      storedFileName,
+      mimeType: canonicalMimeType,
+      fileSize: params.file.size,
+      storageKey,
+      contentSha256,
+      createdAt: now,
+      updatedAt: now,
+    };
 
-      await recordAuditEvent(tx, {
+    await runTransaction(async (txSession) => {
+      await cols.documents.insertOne(docRecord, { session: txSession });
+
+      await recordAuditEvent(txSession, {
         actorId: params.ownerId,
         action: AuditAction.UPLOAD,
-        documentId: created.id,
+        documentId: docRecord._id.toHexString(),
         metadata: {
-          originalFileName: created.originalFileName,
-          mimeType: created.mimeType,
-          fileSize: created.fileSize,
-          contentSha256: created.contentSha256,
+          originalFileName: docRecord.originalFileName,
+          mimeType: docRecord.mimeType,
+          fileSize: docRecord.fileSize,
+          contentSha256: docRecord.contentSha256,
         },
       });
-
-      return created;
     });
 
     return {
-      id: document.id,
-      ownerId: document.ownerId,
-      originalFileName: document.originalFileName,
-      mimeType: document.mimeType,
-      fileSize: document.fileSize,
-      contentSha256: document.contentSha256,
-      createdAt: document.createdAt,
-      updatedAt: document.updatedAt,
+      id: docRecord._id.toHexString(),
+      ownerId: params.ownerId,
+      originalFileName: docRecord.originalFileName,
+      mimeType: docRecord.mimeType,
+      fileSize: docRecord.fileSize,
+      contentSha256: docRecord.contentSha256,
+      createdAt: docRecord.createdAt,
+      updatedAt: docRecord.updatedAt,
     };
   } catch (err) {
-    // Compensating cleanup so failed DB writes never leave orphaned private objects
     await storageProvider.deleteObject(storageKey).catch(() => undefined);
     throw err;
   }
@@ -79,57 +91,75 @@ export async function listOwnedDocuments(params: {
 }) {
   const { userId, search, page, limit } = params;
   const skip = (page - 1) * limit;
+  const cols = await getCollections();
+  const ownerOid = toObjectId(userId);
 
-  const where: Prisma.DocumentWhereInput = {
-    ownerId: userId,
-    ...(search
-      ? {
-          originalFileName: {
-            contains: search,
-            mode: 'insensitive',
-          },
-        }
-      : {}),
+  const filter: Filter<DocumentDoc> = {
+    ownerId: ownerOid,
+    ...(search ? { originalFileName: { $regex: escapeRegex(search), $options: 'i' } } : {}),
   };
 
   const [total, documents] = await Promise.all([
-    prisma.document.count({ where }),
-    prisma.document.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      skip,
-      take: limit,
-      include: {
-        shares: {
-          where: {
-            revokedAt: null,
-            OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-          },
-          select: {
-            id: true,
-            permission: true,
-            expiresAt: true,
-            sharedWithUser: {
-              select: { id: true, name: true, email: true },
-            },
-          },
-        },
-      },
-    }),
+    cols.documents.countDocuments(filter),
+    cols.documents.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
   ]);
 
+  const docIds = documents.map((d) => d._id);
+  const now = new Date();
+  const activeShares = docIds.length
+    ? await cols.documentShares
+        .find({
+          documentId: { $in: docIds },
+          revokedAt: null,
+          $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+        })
+        .toArray()
+    : [];
+
+  const recipientIds = Array.from(
+    new Set(activeShares.map((s) => s.sharedWithUserId.toHexString()))
+  ).map(toObjectId);
+  const recipients = recipientIds.length
+    ? await cols.users
+        .find({ _id: { $in: recipientIds } }, { projection: { name: 1, email: 1 } })
+        .toArray()
+    : [];
+  const recipientMap = new Map(
+    recipients.map((u) => [u._id.toHexString(), { id: u._id.toHexString(), name: u.name, email: u.email }])
+  );
+
+  const sharesByDoc = new Map<string, typeof activeShares>();
+  for (const s of activeShares) {
+    const key = s.documentId.toHexString();
+    const list = sharesByDoc.get(key) ?? [];
+    list.push(s);
+    sharesByDoc.set(key, list);
+  }
+
   return {
-    items: documents.map((doc) => ({
-      id: doc.id,
-      originalFileName: doc.originalFileName,
-      mimeType: doc.mimeType,
-      fileSize: doc.fileSize,
-      contentSha256: doc.contentSha256,
-      createdAt: doc.createdAt,
-      updatedAt: doc.updatedAt,
-      activeShareCount: doc.shares.length,
-      activeShares: doc.shares,
-    })),
+    items: documents.map((doc) => {
+      const docShares = sharesByDoc.get(doc._id.toHexString()) ?? [];
+      return {
+        id: doc._id.toHexString(),
+        originalFileName: doc.originalFileName,
+        mimeType: doc.mimeType,
+        fileSize: doc.fileSize,
+        contentSha256: doc.contentSha256,
+        createdAt: doc.createdAt,
+        updatedAt: doc.updatedAt,
+        activeShareCount: docShares.length,
+        activeShares: docShares.map((s) => ({
+          id: s._id.toHexString(),
+          permission: s.permission,
+          expiresAt: s.expiresAt,
+          sharedWithUser: recipientMap.get(s.sharedWithUserId.toHexString()) ?? {
+            id: s.sharedWithUserId.toHexString(),
+            name: 'Unknown',
+            email: 'unknown',
+          },
+        })),
+      };
+    }),
     pagination: {
       page,
       limit,
@@ -147,58 +177,74 @@ export async function listSharedWithMe(params: {
 }) {
   const { userId, search, page, limit } = params;
   const skip = (page - 1) * limit;
-
+  const cols = await getCollections();
+  const userOid = toObjectId(userId);
   const now = new Date();
-  const where: Prisma.DocumentShareWhereInput = {
-    sharedWithUserId: userId,
+
+  let matchingDocIds: ObjectId[] | undefined;
+  if (search) {
+    const matchingDocs = await cols.documents
+      .find(
+        { originalFileName: { $regex: escapeRegex(search), $options: 'i' } },
+        { projection: { _id: 1 } }
+      )
+      .toArray();
+    matchingDocIds = matchingDocs.map((d) => d._id);
+  }
+
+  const filter: Filter<DocumentShareDoc> = {
+    sharedWithUserId: userOid,
     revokedAt: null,
-    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-    ...(search
-      ? {
-          document: {
-            originalFileName: {
-              contains: search,
-              mode: 'insensitive',
-            },
-          },
-        }
-      : {}),
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+    ...(matchingDocIds ? { documentId: { $in: matchingDocIds } } : {}),
   };
 
   const [total, shares] = await Promise.all([
-    prisma.documentShare.count({ where }),
-    prisma.documentShare.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      skip,
-      take: limit,
-      include: {
-        document: {
-          select: {
-            id: true,
-            originalFileName: true,
-            mimeType: true,
-            fileSize: true,
-            contentSha256: true,
-            createdAt: true,
-          },
-        },
-        owner: {
-          select: { id: true, name: true, email: true },
-        },
-      },
-    }),
+    cols.documentShares.countDocuments(filter),
+    cols.documentShares.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
   ]);
 
+  const docIds = Array.from(new Set(shares.map((s) => s.documentId.toHexString()))).map(toObjectId);
+  const ownerIds = Array.from(new Set(shares.map((s) => s.ownerId.toHexString()))).map(toObjectId);
+
+  const [docs, owners] = await Promise.all([
+    docIds.length ? cols.documents.find({ _id: { $in: docIds } }).toArray() : Promise.resolve([]),
+    ownerIds.length
+      ? cols.users.find({ _id: { $in: ownerIds } }, { projection: { name: 1, email: 1 } }).toArray()
+      : Promise.resolve([]),
+  ]);
+
+  const docMap = new Map(docs.map((d) => [d._id.toHexString(), d]));
+  const ownerMap = new Map(
+    owners.map((o) => [o._id.toHexString(), { id: o._id.toHexString(), name: o.name, email: o.email }])
+  );
+
   return {
-    items: shares.map((share) => ({
-      shareId: share.id,
-      permission: share.permission,
-      sharedAt: share.createdAt,
-      expiresAt: share.expiresAt,
-      owner: share.owner,
-      document: share.document,
-    })),
+    items: shares
+      .map((share) => {
+        const doc = docMap.get(share.documentId.toHexString());
+        if (!doc) return null;
+        return {
+          shareId: share._id.toHexString(),
+          permission: share.permission,
+          sharedAt: share.createdAt,
+          expiresAt: share.expiresAt,
+          owner: ownerMap.get(share.ownerId.toHexString()) ?? {
+            id: share.ownerId.toHexString(),
+            name: 'Unknown',
+            email: 'unknown',
+          },
+          document: {
+            id: doc._id.toHexString(),
+            originalFileName: doc.originalFileName,
+            mimeType: doc.mimeType,
+            fileSize: doc.fileSize,
+            contentSha256: doc.contentSha256,
+            createdAt: doc.createdAt,
+          },
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null),
     pagination: {
       page,
       limit,
@@ -211,28 +257,43 @@ export async function listSharedWithMe(params: {
 export async function getDocumentDetails(params: { userId: string; documentId: string }) {
   const authz = await authorizeDocumentAccess(params.userId, params.documentId, 'VIEW');
   const { document, accessType, effectivePermission } = authz;
-
   const isManager = accessType === 'OWNER' || accessType === 'ADMIN';
 
-  const activeShares = isManager
-    ? await prisma.documentShare.findMany({
-        where: {
-          documentId: document.id,
-          revokedAt: null,
-          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-        },
-        orderBy: { createdAt: 'desc' },
-        select: {
-          id: true,
-          permission: true,
-          createdAt: true,
-          expiresAt: true,
-          sharedWithUser: {
-            select: { id: true, name: true, email: true },
-          },
-        },
+  let activeShares;
+  if (isManager) {
+    const cols = await getCollections();
+    const now = new Date();
+    const shares = await cols.documentShares
+      .find({
+        documentId: document._id,
+        revokedAt: null,
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
       })
-    : undefined;
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const recipientIds = shares.map((s) => s.sharedWithUserId);
+    const recipients = recipientIds.length
+      ? await cols.users
+          .find({ _id: { $in: recipientIds } }, { projection: { name: 1, email: 1 } })
+          .toArray()
+      : [];
+    const recipientMap = new Map(
+      recipients.map((u) => [u._id.toHexString(), { id: u._id.toHexString(), name: u.name, email: u.email }])
+    );
+
+    activeShares = shares.map((s) => ({
+      id: s._id.toHexString(),
+      permission: s.permission,
+      createdAt: s.createdAt,
+      expiresAt: s.expiresAt,
+      sharedWithUser: recipientMap.get(s.sharedWithUserId.toHexString()) ?? {
+        id: s.sharedWithUserId.toHexString(),
+        name: 'Unknown',
+        email: 'unknown',
+      },
+    }));
+  }
 
   return {
     id: document.id,
@@ -286,8 +347,8 @@ export async function streamAuthorizedDocument(params: {
 
   const stream = await storageProvider.getObjectStream(document.storageKey);
 
-  await prisma.$transaction(async (tx) => {
-    await recordAuditEvent(tx, {
+  await runTransaction((txSession) =>
+    recordAuditEvent(txSession, {
       actorId: params.userId,
       action: params.mode === 'preview' ? AuditAction.VIEW : AuditAction.DOWNLOAD,
       documentId: document.id,
@@ -296,8 +357,8 @@ export async function streamAuthorizedDocument(params: {
         accessType,
         effectivePermission,
       },
-    });
-  });
+    })
+  );
 
   return {
     document: {
@@ -313,22 +374,22 @@ export async function streamAuthorizedDocument(params: {
 export async function deleteDocument(params: { userId: string; documentId: string }) {
   const authz = await authorizeDocumentAccess(params.userId, params.documentId, 'MANAGE');
   const { document, accessType } = authz;
+  const cols = await getCollections();
 
-  await prisma.$transaction(async (tx) => {
-    await recordAuditEvent(tx, {
+  await runTransaction(async (txSession) => {
+    await recordAuditEvent(txSession, {
       actorId: params.userId,
       action: AuditAction.DELETE,
       documentId: document.id,
       metadata: {
         originalFileName: document.originalFileName,
-        ownerId: document.ownerId,
+        ownerId: document.ownerId.toHexString(),
         deletedByRole: accessType,
       },
     });
 
-    await tx.document.delete({
-      where: { id: document.id },
-    });
+    await cols.documentShares.deleteMany({ documentId: document._id }, { session: txSession });
+    await cols.documents.deleteOne({ _id: document._id }, { session: txSession });
   });
 
   await storageProvider.deleteObject(document.storageKey).catch((err) => {
@@ -338,84 +399,91 @@ export async function deleteDocument(params: { userId: string; documentId: strin
 
 export async function getUserDashboardSummary(userId: string) {
   const now = new Date();
+  const userOid = toObjectId(userId);
+  const cols = await getCollections();
   const activeShareFilter = {
     revokedAt: null,
-    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
   };
 
   const [
     totalOwned,
-    sharedWithOthersDocs,
+    sharedWithOthersDocIds,
     sharedWithMeCount,
     recentOwnedDocs,
-    recentSharedDocs,
+    recentSharedRows,
   ] = await Promise.all([
-    prisma.document.count({ where: { ownerId: userId } }),
-    prisma.documentShare.findMany({
-      where: { ownerId: userId, ...activeShareFilter },
-      distinct: ['documentId'],
-      select: { documentId: true },
-    }),
-    prisma.documentShare.count({
-      where: { sharedWithUserId: userId, ...activeShareFilter },
-    }),
-    prisma.document.findMany({
-      where: { ownerId: userId },
-      orderBy: { createdAt: 'desc' },
-      take: 5,
-      select: {
-        id: true,
-        originalFileName: true,
-        mimeType: true,
-        fileSize: true,
-        createdAt: true,
-        _count: {
-          select: {
-            shares: { where: activeShareFilter },
-          },
-        },
-      },
-    }),
-    prisma.documentShare.findMany({
-      where: { sharedWithUserId: userId, ...activeShareFilter },
-      orderBy: { createdAt: 'desc' },
-      take: 5,
-      include: {
-        document: {
-          select: {
-            id: true,
-            originalFileName: true,
-            mimeType: true,
-            fileSize: true,
-          },
-        },
-        owner: {
-          select: { id: true, name: true, email: true },
-        },
-      },
-    }),
+    cols.documents.countDocuments({ ownerId: userOid }),
+    cols.documentShares.distinct('documentId', { ownerId: userOid, ...activeShareFilter }),
+    cols.documentShares.countDocuments({ sharedWithUserId: userOid, ...activeShareFilter }),
+    cols.documents.find({ ownerId: userOid }).sort({ createdAt: -1 }).limit(5).toArray(),
+    cols.documentShares
+      .find({ sharedWithUserId: userOid, ...activeShareFilter })
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .toArray(),
   ]);
+
+  const ownedDocIds = recentOwnedDocs.map((d) => d._id);
+  const ownedShares = ownedDocIds.length
+    ? await cols.documentShares
+        .find({ documentId: { $in: ownedDocIds }, ...activeShareFilter })
+        .toArray()
+    : [];
+  const shareCountMap = new Map<string, number>();
+  for (const s of ownedShares) {
+    const k = s.documentId.toHexString();
+    shareCountMap.set(k, (shareCountMap.get(k) ?? 0) + 1);
+  }
+
+  const sharedDocIds = recentSharedRows.map((s) => s.documentId);
+  const sharedOwnerIds = recentSharedRows.map((s) => s.ownerId);
+  const [sharedDocs, sharedOwners] = await Promise.all([
+    sharedDocIds.length ? cols.documents.find({ _id: { $in: sharedDocIds } }).toArray() : Promise.resolve([]),
+    sharedOwnerIds.length
+      ? cols.users.find({ _id: { $in: sharedOwnerIds } }, { projection: { name: 1, email: 1 } }).toArray()
+      : Promise.resolve([]),
+  ]);
+  const sharedDocMap = new Map(sharedDocs.map((d) => [d._id.toHexString(), d]));
+  const sharedOwnerMap = new Map(
+    sharedOwners.map((o) => [o._id.toHexString(), { id: o._id.toHexString(), name: o.name, email: o.email }])
+  );
 
   return {
     stats: {
       totalOwned,
-      sharedWithOthers: sharedWithOthersDocs.length,
+      sharedWithOthers: sharedWithOthersDocIds.length,
       sharedWithMe: sharedWithMeCount,
     },
     recentOwnedDocs: recentOwnedDocs.map((d) => ({
-      id: d.id,
+      id: d._id.toHexString(),
       originalFileName: d.originalFileName,
       mimeType: d.mimeType,
       fileSize: d.fileSize,
       createdAt: d.createdAt,
-      activeShareCount: d._count.shares,
+      activeShareCount: shareCountMap.get(d._id.toHexString()) ?? 0,
     })),
-    recentSharedDocs: recentSharedDocs.map((s) => ({
-      shareId: s.id,
-      permission: s.permission,
-      sharedAt: s.createdAt,
-      owner: s.owner,
-      document: s.document,
-    })),
+    recentSharedDocs: recentSharedRows
+      .map((s) => {
+        const doc = sharedDocMap.get(s.documentId.toHexString());
+        if (!doc) return null;
+        return {
+          shareId: s._id.toHexString(),
+          permission: s.permission,
+          sharedAt: s.createdAt,
+          owner: sharedOwnerMap.get(s.ownerId.toHexString()) ?? {
+            id: s.ownerId.toHexString(),
+            name: 'Unknown',
+            email: 'unknown',
+          },
+          document: {
+            id: doc._id.toHexString(),
+            originalFileName: doc.originalFileName,
+            mimeType: doc.mimeType,
+            fileSize: doc.fileSize,
+          },
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null),
   };
 }

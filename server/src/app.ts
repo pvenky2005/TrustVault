@@ -1,7 +1,7 @@
 import cookieParser from 'cookie-parser';
 import express from 'express';
+import { getDb } from './config/db.js';
 import { env } from './config/env.js';
-import { prisma } from './config/prisma.js';
 import { attachSession } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { apiRateLimiter, corsMiddleware, helmetMiddleware } from './middleware/security.js';
@@ -27,10 +27,12 @@ export function createApp() {
 
   app.get('/api/health', async (_req, res) => {
     try {
-      await prisma.$queryRaw`SELECT 1`;
+      const db = await getDb();
+      await db.command({ ping: 1 });
       res.json({
         status: 'ok',
         service: 'vaultsecure-api',
+        database: 'mongodb-atlas',
         storageProvider: env.STORAGE_PROVIDER,
         timestamp: new Date().toISOString(),
       });

@@ -1,4 +1,4 @@
-import { prisma } from '../config/prisma.js';
+import { disconnectDb } from '../config/db.js';
 import { verifyAuditChain } from '../services/audit.service.js';
 
 async function main() {
@@ -15,5 +15,5 @@ main()
     process.exit(1);
   })
   .finally(async () => {
-    await prisma.$disconnect();
+    await disconnectDb();
   });

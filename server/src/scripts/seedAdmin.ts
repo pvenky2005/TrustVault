@@ -1,5 +1,5 @@
+import { disconnectDb } from '../config/db.js';
 import { ensureBootstrapAdmin } from '../services/auth.service.js';
-import { prisma } from '../config/prisma.js';
 
 async function main() {
   await ensureBootstrapAdmin();
@@ -12,5 +12,5 @@ main()
     process.exit(1);
   })
   .finally(async () => {
-    await prisma.$disconnect();
+    await disconnectDb();
   });

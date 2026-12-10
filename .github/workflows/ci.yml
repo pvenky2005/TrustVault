@@ -10,27 +10,12 @@ jobs:
   security-and-e2e:
     runs-on: ubuntu-latest
 
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: vaultsecure_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     env:
       NODE_ENV: test
       PORT: 4000
       TRUST_PROXY: 1
       CLIENT_ORIGIN: http://localhost:5173
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/vaultsecure_ci?schema=public
+      DATABASE_URL: mongodb://127.0.0.1:27017/vaultsecure_ci?replicaSet=rs0
       SESSION_SECRET: ci-super-secret-key-at-least-32-characters-long
       SESSION_TTL_HOURS: 24
       COOKIE_NAME: tv_session
@@ -44,6 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: supercharge/mongodb-github-action@1.12.0
+        with:
+          mongodb-version: '7.0'
+          mongodb-replica-set: rs0
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -55,19 +45,16 @@ jobs:
           npm --prefix client ci
           npm ci
 
-      - name: Run database migrations & seed admin
+      - name: Initialize MongoDB indexes & seed admin
         working-directory: server
-        run: |
-          npx prisma migrate deploy
-          npx prisma generate
-          npm run seed:admin
+        run: npm run db:setup
 
       - name: Typecheck & build backend and frontend
         run: |
           npm --prefix server run typecheck
           npm run build
 
-      - name: Run adversarial security suite (18+ tests)
+      - name: Run adversarial security suite (23 tests)
         run: npm --prefix server run test
 
       - name: Verify audit hash chain via CLI

@@ -1,7 +1,10 @@
-import { AuditAction, SharePermission } from '@prisma/client';
 import { z } from 'zod';
+import { AuditAction, SharePermission } from '../config/db.js';
 
-export const uuidParamSchema = z.string().uuid('Invalid identifier');
+const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
+
+export const objectIdSchema = z.string().regex(OBJECT_ID_REGEX, 'Invalid identifier');
+export const uuidParamSchema = objectIdSchema;
 
 export const paginationQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
@@ -11,7 +14,7 @@ export const paginationQuerySchema = z.object({
 
 export const shareDocumentSchema = z
   .object({
-    recipientUserId: z.string().uuid('Valid recipient user ID is required'),
+    recipientUserId: objectIdSchema,
     permission: z.nativeEnum(SharePermission),
     expiresAt: z
       .string()
@@ -35,6 +38,6 @@ export const updateShareSchema = z
 export const auditQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
-  documentId: z.string().uuid().optional(),
+  documentId: objectIdSchema.optional(),
   action: z.nativeEnum(AuditAction).optional(),
 });

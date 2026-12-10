@@ -29,7 +29,7 @@
 - **Centralized Server-Side Authorization**: Every view, download, share, revocation, deletion, and audit request executes `authorizeDocumentAccess()` directly against PostgreSQL with zero cached permissions or signed URLs.
 - **Granular `VIEW` vs. `DOWNLOAD` & Time-Limited Shares**: `VIEW` recipients can inspect documents through the authenticated preview endpoint (`Content-Disposition: inline`, `Cache-Control: no-store`) and are blocked (`403 Forbidden`) from the download endpoint. Owners can also attach optional automatic expiration windows (`expiresAt`) enforced at request time.
 - **Immediate Revocation & Session Governance**: Revoking a share updates `revokedAt` and records a `REVOKE` audit entry inside a single transaction; users can inspect and terminate individual active sessions in Settings, and admins can suspend/reactivate accounts (immediately revoking all active sessions).
-- **Tamper-Evident Audit Logging & Export**: Every `LOGIN`, `UPLOAD`, `SHARE`, `REVOKE`, `VIEW`, `DOWNLOAD`, `DELETE`, `ACCOUNT_SUSPEND`, and `ACCOUNT_ACTIVATE` event is serialized with PostgreSQL advisory locks, SHA-256 hash-chained from a genesis hash, protected against `UPDATE`/`DELETE`/`TRUNCATE` by PostgreSQL triggers, verifiable via `GET /api/audit/verify` or `npm --prefix server run audit:verify`, and exportable as CSV/JSON (with formula-injection escaping).
+- **Tamper-Evident Audit Logging & Export**: Every `LOGIN`, `UPLOAD`, `SHARE`, `REVOKE`, `VIEW`, `DOWNLOAD`, `DELETE`, `ACCOUNT_SUSPEND`, and `ACCOUNT_ACTIVATE` event is serialized inside MongoDB multi-document ACID transactions using an exclusive `AuditCounter` document lock, SHA-256 hash-chained from a genesis hash, protected against application `UPDATE`/`DELETE` by an append-only `AuditLog` wrapper, verifiable via `GET /api/audit/verify` or `npm --prefix server run audit:verify`, and exportable as CSV/JSON (with formula-injection escaping).
 - **12-Page React SaaS UI**: Responsive light-theme navy/indigo dashboard covering Landing, Register, Login, Dashboard, My Documents, Shared With Me, Upload, Document Details, Share/Revoke, Audit Logs, Profile & Settings, and Admin Console.
 
 ---
@@ -41,10 +41,10 @@
 | Frontend | React 19, Vite, TypeScript, Tailwind CSS v4, React Router v7, Axios, Lucide React |
 | Backend | Node.js, Express, TypeScript, Zod, Helmet, CORS, Express Rate Limit, Multer v2 |
 | Auth & Crypto | Argon2id (`argon2`), Node `crypto` (CSPRNG, SHA-256, HMAC-SHA256, `timingSafeEqual`) |
-| Database | PostgreSQL (Neon in prod), Prisma ORM |
+| Database | MongoDB Atlas (Official `mongodb` Node.js Driver) |
 | Private Storage | Cloudflare R2 (`@aws-sdk/client-s3`) |
 | Testing | Vitest, Supertest, Playwright |
-| Deployment | Vercel (Frontend), Render (Backend), Neon (PostgreSQL), Cloudflare R2 (Object Storage) |
+| Deployment | Vercel (Frontend), Render (Backend), MongoDB Atlas (Database), Cloudflare R2 (Object Storage) |
 
 ---
 
@@ -53,7 +53,7 @@
 ```mermaid
 flowchart LR
   Browser["React SPA (Vercel)"] -->|"HTTPS + HttpOnly Cookie + X-CSRF-Token"| API["Express API (Render)"]
-  API -->|"authorizeDocumentAccess() + Transactions"| DB[("Neon PostgreSQL")]
+  API -->|"authorizeDocumentAccess() + ACID Transactions"| DB[("MongoDB Atlas")]
   API -->|"Private S3 API (Stream Only, No Public URLs)"| R2[("Cloudflare R2 Private Bucket")]
 ```
 
@@ -61,13 +61,13 @@ flowchart LR
 
 ## Database Design
 
-Implemented in `server/prisma/schema.prisma` and `server/prisma/migrations/20261209174053_init/migration.sql`:
+Implemented in `server/src/config/db.ts` using the official `mongodb` Node.js driver:
 
-- **`User`**: `id`, `name`, `email` (unique), `passwordHash`, `role` (`USER` | `ADMIN`), timestamps.
-- **`Session`**: `id`, `userId` (FK), `tokenHash` (SHA-256 of cookie token), `csrfSecret`, `data`, `ipAddress`, `userAgent`, `expiresAt`.
-- **`Document`**: `id`, `ownerId` (FK), `originalFileName`, `storedFileName`, `mimeType`, `fileSize`, `storageKey` (unique), timestamps.
-- **`DocumentShare`**: `id`, `documentId` (FK), `ownerId` (FK), `sharedWithUserId` (FK), `permission` (`VIEW` | `DOWNLOAD`), `createdAt`, `revokedAt`. Enforces uniqueness of active shares via partial unique index `WHERE "revokedAt" IS NULL`.
-- **`AuditLog`**: `id`, `sequence` (`BIGSERIAL`), `actorId` (FK `ON DELETE RESTRICT`), `action`, `documentId` (nullable UUID without cascading FK so document deletion preserves audit records), `metadata` (`JSONB`), `timestamp`, `previousHash`, `currentHash`. Protected by PostgreSQL `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers.
+- **`User`**: `_id`, `name`, `email` (unique), `passwordHash`, `role` (`USER` | `ADMIN`), `isActive`, timestamps.
+- **`Session`**: `_id`, `userId`, `tokenHash` (SHA-256 of cookie token), `csrfSecret`, `data`, `ipAddress`, `userAgent`, `expiresAt`.
+- **`Document`**: `_id`, `ownerId`, `originalFileName`, `storedFileName`, `mimeType`, `fileSize`, `storageKey` (unique), `contentSha256`, timestamps.
+- **`DocumentShare`**: `_id`, `documentId`, `ownerId`, `sharedWithUserId`, `permission` (`VIEW` | `DOWNLOAD`), `createdAt`, `expiresAt`, `revokedAt`. Enforces uniqueness of active shares via partial unique index `DocumentShare_active_unique` (`partialFilterExpression: { revokedAt: { $type: 'null' } }`).
+- **`AuditCounter` & `AuditLog`**: `AuditCounter` (`_id: "audit_chain_head"`) serializes concurrent transactions; `AuditLog` stores `_id`, `sequence` (unique), `actorId`, `action`, `documentId` (nullable `ObjectId` so document deletion preserves audit records), `metadata`, `timestamp`, `previousHash`, `currentHash`. Wrapped by an append-only `Proxy` blocking all `update*`/`delete*`/`replace*`/`drop` operations in application code.
 
 ---
 
@@ -75,7 +75,7 @@ Implemented in `server/prisma/schema.prisma` and `server/prisma/migrations/20261
 
 - **Authentication**: Public `/api/auth/register` always creates `Role.USER` (Zod `.strict()` rejects any `role` field). Admins are provisioned exclusively via server-side environment bootstrap (`ensureBootstrapAdmin` / `npm run seed:admin`). Cookies are `HttpOnly`, paired with `X-CSRF-Token` verification (`deriveSessionCsrfToken` for authenticated sessions and signed double-submit cookie `tv_csrf_sig` for pre-auth routes).
 - **Authorization (`server/src/services/authorization.service.ts`)**: `authorizeDocumentAccess(userId, documentId, requiredPermission)` checks session identity -> document existence -> `OWNER` -> `ADMIN` -> active `DocumentShare` (`revokedAt IS NULL`) -> permission match (`VIEW` vs `DOWNLOAD` vs `MANAGE`).
-- **Audit Hash Chain (`server/src/services/audit.service.ts`)**: Acquires `pg_advisory_xact_lock(98421001)` inside the active DB transaction, reads the latest `currentHash` (or `GENESIS_HASH`), canonicalizes JSON metadata recursively, computes `SHA256(previousHash|actorId|action|documentId|timestampISO|canonicalJson(metadata))`, and inserts the row.
+- **Audit Hash Chain (`server/src/services/audit.service.ts`)**: Updates `AuditCounter` (`_id: "audit_chain_head"`) inside `runTransaction` (`session.withTransaction` with majority read/write concern) to acquire an exclusive WiredTiger document lock, reads `latestHash`, canonicalizes metadata recursively, computes `SHA256(previousHash|actorId|action|documentId|timestampISO|canonicalJson(metadata))`, and inserts the `AuditLog` document.
 
 ---
 
@@ -83,7 +83,7 @@ Implemented in `server/prisma/schema.prisma` and `server/prisma/migrations/20261
 
 ### 1. Prerequisites
 - Node.js >= 20
-- PostgreSQL (or Prisma's built-in `npx prisma dev`)
+- MongoDB Atlas cluster (or local MongoDB replica set)
 
 ### 2. Install Dependencies
 ```bash
@@ -102,7 +102,7 @@ Key variables:
 |---|---|
 | `NODE_ENV` | `development`, `test`, or `production` |
 | `CLIENT_ORIGIN` | Allowed frontend origin(s) for CORS & CSRF Origin check |
-| `DATABASE_URL` | PostgreSQL connection string (append `&pgbouncer=true` if using pooled connections) |
+| `DATABASE_URL` | MongoDB Atlas SRV connection string (`mongodb+srv://...`) |
 | `SESSION_SECRET` | Random secret >= 32 characters |
 | `COOKIE_SAME_SITE` | `lax` locally; `none` for cross-origin Vercel -> Render production |
 | `COOKIE_SECURE` | `false` on HTTP localhost; `true` in HTTPS production |
@@ -110,12 +110,10 @@ Key variables:
 | `STORAGE_PROVIDER` | `local` (dev/test only) or `r2` (required in production) |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_ENDPOINT` | Private Cloudflare R2 credentials |
 
-### 4. Database Migrations & Admin Seed
+### 4. Database Setup & Admin Seed
 ```bash
 cd server
-npx prisma migrate deploy
-npx prisma generate
-npm run seed:admin
+npm run db:setup
 ```
 
 ### 5. Start Development Servers
@@ -145,17 +143,18 @@ npm run test:e2e
 
 ---
 
-## Production Deployment (Neon + Cloudflare R2 + Render + Vercel)
+## Production Deployment (MongoDB Atlas + Cloudflare R2 + Render + Vercel)
 
-1. **Neon PostgreSQL**:
-   - Create a Neon project and copy the connection string (include `?sslmode=require&pgbouncer=true` if using the pooled Neon endpoint, or use the direct endpoint for migrations).
+1. **MongoDB Atlas**:
+   - Create an Atlas cluster and database user (for stricter audit immutability, restrict the production DB user on the `AuditLog` collection to `insert` and `find` only).
+   - Copy your `mongodb+srv://...` connection string into Render's `DATABASE_URL` environment variable.
 2. **Cloudflare R2**:
    - Create a **private** R2 bucket (do NOT enable public bucket access or custom public domains).
    - Generate an R2 API token with Object Read & Write permissions scoped to that bucket.
 3. **Render (Backend)**:
    - Connect the repository using `render.yaml` (`rootDir: server`).
    - Set environment variables: `NODE_ENV=production`, `DATABASE_URL`, `CLIENT_ORIGIN=https://<your-vercel-app>.vercel.app`, `SESSION_SECRET`, `COOKIE_SAME_SITE=none`, `COOKIE_SECURE=true`, `STORAGE_PROVIDER=r2`, `R2_*`, `ADMIN_*`.
-   - Render runs `npx prisma migrate deploy` on deploy and verifies `/api/health`.
+   - Render runs `npm run db:setup` on deploy to ensure indexes/admin bootstrap and verifies `/api/health`.
 4. **Vercel (Frontend)**:
    - Import `client/` as the Root Directory in Vercel (`client/vercel.json` provides SPA rewrites).
    - Set `VITE_API_URL=https://<your-render-service>.onrender.com/api`.
@@ -166,7 +165,7 @@ npm run test:e2e
 
 ## Security Limitations (Honest Disclosure)
 
-- A database superuser/DBA with direct SQL privileges can disable PostgreSQL triggers and rewrite the entire `AuditLog` table and hash chain; external WORM log shipping or external hash anchoring is required to defend against a compromised DBA.
+- A privileged MongoDB Atlas administrator with direct database write privileges can rewrite the entire `AuditLog` collection and hash chain; external WORM log shipping or external hash anchoring is required to defend against a compromised DBA. Unlike SQL triggers, MongoDB enforces collection-level immutability via Atlas custom DB user roles (`insert` + `find` only on `AuditLog`), paired with our application-level append-only `Proxy`.
 - `VIEW` permission prevents calling the `/download` endpoint, but bytes rendered inside the browser preview can still be captured by client-side screenshots or network inspection; previously downloaded files cannot be remotely recalled after revocation.
 - Upload validation inspects extensions, MIME types, and binary magic bytes, not full antivirus/macro scanning of `.doc`/`.docx` or PDF JavaScript.
 

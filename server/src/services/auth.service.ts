@@ -1,6 +1,13 @@
-import { AuditAction, Role } from '@prisma/client';
+import { ObjectId } from 'mongodb';
+import {
+  AuditAction,
+  getCollections,
+  isValidObjectId,
+  Role,
+  runTransaction,
+  toObjectId,
+} from '../config/db.js';
 import { env } from '../config/env.js';
-import { prisma } from '../config/prisma.js';
 import {
   deriveSessionCsrfToken,
   generateRandomToken,
@@ -8,40 +15,54 @@ import {
   sha256Hex,
   verifyPassword,
 } from '../utils/crypto.js';
-import { ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../utils/errors.js';
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  UnauthorizedError,
+} from '../utils/errors.js';
 import { recordAuditEvent } from './audit.service.js';
 
-// Precomputed Argon2id hash used to equalize timing when an email is not found
 const DUMMY_ARGON2_HASH =
   '$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHRmb3J0aW1pbmc$AAAAAAAAAAAAAAAAAAAAAA';
 
 export async function registerUser(input: { name: string; email: string; password: string }) {
   const email = input.email.trim().toLowerCase();
-  const existing = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+  const cols = await getCollections();
+  const existing = await cols.users.findOne({ email }, { projection: { _id: 1 } });
   if (existing) {
     throw new ConflictError('An account with this email already exists', 'EMAIL_EXISTS');
   }
 
   const passwordHash = await hashPassword(input.password);
+  const now = new Date();
+  const doc = {
+    _id: new ObjectId(),
+    name: input.name.trim(),
+    email,
+    passwordHash,
+    role: Role.USER,
+    isActive: true,
+    createdAt: now,
+    updatedAt: now,
+  };
 
-  // Public registration ALWAYS assigns Role.USER regardless of any external input.
-  const user = await prisma.user.create({
-    data: {
-      name: input.name.trim(),
-      email,
-      passwordHash,
-      role: Role.USER,
-    },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      role: true,
-      createdAt: true,
-    },
-  });
+  try {
+    await cols.users.insertOne(doc);
+  } catch (err) {
+    if ((err as { code?: number })?.code === 11000) {
+      throw new ConflictError('An account with this email already exists', 'EMAIL_EXISTS');
+    }
+    throw err;
+  }
 
-  return user;
+  return {
+    id: doc._id.toHexString(),
+    name: doc.name,
+    email: doc.email,
+    role: doc.role,
+    createdAt: doc.createdAt,
+  };
 }
 
 export async function loginUser(input: {
@@ -52,7 +73,8 @@ export async function loginUser(input: {
   userAgent?: string;
 }) {
   const email = input.email.trim().toLowerCase();
-  const user = await prisma.user.findUnique({ where: { email } });
+  const cols = await getCollections();
+  const user = await cols.users.findOne({ email });
 
   if (!user) {
     await verifyPassword(DUMMY_ARGON2_HASH, input.password);
@@ -72,30 +94,34 @@ export async function loginUser(input: {
   const tokenHash = sha256Hex(rawSessionToken);
   const csrfSecret = generateRandomToken(32);
   const ttlMs = env.SESSION_TTL_HOURS * 60 * 60 * 1000;
-  const expiresAt = new Date(Date.now() + ttlMs);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlMs);
 
-  const session = await prisma.$transaction(async (tx) => {
-    // Prevent session fixation by invalidating any prior session cookie
+  const createdSession = await runTransaction(async (txSession) => {
     if (input.previousToken) {
-      await tx.session.deleteMany({
-        where: { tokenHash: sha256Hex(input.previousToken) },
-      });
+      await cols.sessions.deleteMany(
+        { tokenHash: sha256Hex(input.previousToken) },
+        { session: txSession }
+      );
     }
 
-    const createdSession = await tx.session.create({
-      data: {
-        userId: user.id,
-        tokenHash,
-        csrfSecret,
-        data: { loginAt: new Date().toISOString() },
-        ipAddress: input.ipAddress?.slice(0, 64) ?? null,
-        userAgent: input.userAgent?.slice(0, 256) ?? null,
-        expiresAt,
-      },
-    });
+    const sessionDoc = {
+      _id: new ObjectId(),
+      userId: user._id,
+      tokenHash,
+      csrfSecret,
+      data: { loginAt: now.toISOString() },
+      ipAddress: input.ipAddress?.slice(0, 64) ?? null,
+      userAgent: input.userAgent?.slice(0, 256) ?? null,
+      expiresAt,
+      createdAt: now,
+      updatedAt: now,
+    };
 
-    await recordAuditEvent(tx, {
-      actorId: user.id,
+    await cols.sessions.insertOne(sessionDoc, { session: txSession });
+
+    await recordAuditEvent(txSession, {
+      actorId: user._id.toHexString(),
       action: AuditAction.LOGIN,
       documentId: null,
       metadata: {
@@ -105,22 +131,23 @@ export async function loginUser(input: {
       },
     });
 
-    return createdSession;
+    return sessionDoc;
   });
 
-  const csrfToken = deriveSessionCsrfToken(session.id, session.csrfSecret);
+  const sessionId = createdSession._id.toHexString();
+  const csrfToken = deriveSessionCsrfToken(sessionId, createdSession.csrfSecret);
 
   return {
     rawSessionToken,
     ttlMs,
     csrfToken,
     session: {
-      id: session.id,
-      expiresAt: session.expiresAt,
-      createdAt: session.createdAt,
+      id: sessionId,
+      expiresAt: createdSession.expiresAt,
+      createdAt: createdSession.createdAt,
     },
     user: {
-      id: user.id,
+      id: user._id.toHexString(),
       name: user.name,
       email: user.email,
       role: user.role,
@@ -131,24 +158,29 @@ export async function loginUser(input: {
 
 export async function logoutSession(rawToken: string | undefined): Promise<void> {
   if (!rawToken) return;
-  await prisma.session.deleteMany({
-    where: { tokenHash: sha256Hex(rawToken) },
-  });
+  const cols = await getCollections();
+  await cols.sessions.deleteMany({ tokenHash: sha256Hex(rawToken) });
 }
 
 export async function updateUserProfile(userId: string, name: string) {
-  return prisma.user.update({
-    where: { id: userId },
-    data: { name: name.trim() },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      role: true,
-      createdAt: true,
-      updatedAt: true,
-    },
-  });
+  const cols = await getCollections();
+  const updated = await cols.users.findOneAndUpdate(
+    { _id: toObjectId(userId) },
+    { $set: { name: name.trim(), updatedAt: new Date() } },
+    {
+      returnDocument: 'after',
+      projection: { name: 1, email: 1, role: 1, createdAt: 1, updatedAt: 1 },
+    }
+  );
+  if (!updated) throw new UnauthorizedError('User not found');
+  return {
+    id: updated._id.toHexString(),
+    name: updated.name,
+    email: updated.email,
+    role: updated.role,
+    createdAt: updated.createdAt,
+    updatedAt: updated.updatedAt,
+  };
 }
 
 export async function changeUserPassword(params: {
@@ -157,7 +189,9 @@ export async function changeUserPassword(params: {
   currentPassword: string;
   newPassword: string;
 }) {
-  const user = await prisma.user.findUnique({ where: { id: params.userId } });
+  const cols = await getCollections();
+  const userOid = toObjectId(params.userId);
+  const user = await cols.users.findOne({ _id: userOid });
   if (!user) {
     throw new UnauthorizedError('User not found');
   }
@@ -169,72 +203,72 @@ export async function changeUserPassword(params: {
 
   const newHash = await hashPassword(params.newPassword);
 
-  await prisma.$transaction(async (tx) => {
-    await tx.user.update({
-      where: { id: user.id },
-      data: { passwordHash: newHash },
-    });
+  await runTransaction(async (txSession) => {
+    await cols.users.updateOne(
+      { _id: userOid },
+      { $set: { passwordHash: newHash, updatedAt: new Date() } },
+      { session: txSession }
+    );
 
-    // Invalidate other sessions so stolen sessions cannot persist after password change
-    await tx.session.deleteMany({
-      where: {
-        userId: user.id,
-        id: { not: params.currentSessionId },
-      },
-    });
+    await cols.sessions.deleteMany(
+      { userId: userOid, _id: { $ne: toObjectId(params.currentSessionId) } },
+      { session: txSession }
+    );
   });
 }
 
 export async function listActiveSessions(userId: string, currentSessionId: string) {
-  const sessions = await prisma.session.findMany({
-    where: {
-      userId,
-      expiresAt: { gt: new Date() },
-    },
-    orderBy: { createdAt: 'desc' },
-    select: {
-      id: true,
-      ipAddress: true,
-      userAgent: true,
-      createdAt: true,
-      expiresAt: true,
-    },
-  });
+  const cols = await getCollections();
+  const sessions = await cols.sessions
+    .find(
+      { userId: toObjectId(userId), expiresAt: { $gt: new Date() } },
+      { projection: { ipAddress: 1, userAgent: 1, createdAt: 1, expiresAt: 1 } }
+    )
+    .sort({ createdAt: -1 })
+    .toArray();
 
   return sessions.map((s) => ({
-    ...s,
-    isCurrent: s.id === currentSessionId,
+    id: s._id.toHexString(),
+    ipAddress: s.ipAddress,
+    userAgent: s.userAgent,
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt,
+    isCurrent: s._id.toHexString() === currentSessionId,
   }));
 }
 
 export async function revokeSessionById(userId: string, sessionId: string) {
-  const result = await prisma.session.deleteMany({
-    where: {
-      id: sessionId,
-      userId,
-    },
+  if (!isValidObjectId(sessionId)) {
+    throw new NotFoundError('Session not found');
+  }
+  const cols = await getCollections();
+  const result = await cols.sessions.deleteOne({
+    _id: toObjectId(sessionId),
+    userId: toObjectId(userId),
   });
 
-  if (result.count === 0) {
+  if (result.deletedCount === 0) {
     throw new NotFoundError('Session not found');
   }
 }
 
 export async function revokeOtherSessions(userId: string, currentSessionId: string) {
-  const result = await prisma.session.deleteMany({
-    where: {
-      userId,
-      id: { not: currentSessionId },
-    },
+  const cols = await getCollections();
+  const result = await cols.sessions.deleteMany({
+    userId: toObjectId(userId),
+    _id: { $ne: toObjectId(currentSessionId) },
   });
-  return { revokedCount: result.count };
+  return { revokedCount: result.deletedCount };
 }
 
 export async function getAccountProfileSummary(userId: string) {
   const now = new Date();
+  const userOid = toObjectId(userId);
+  const cols = await getCollections();
+
   const activeShareFilter = {
     revokedAt: null,
-    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
   };
 
   const [
@@ -245,35 +279,43 @@ export async function getAccountProfileSummary(userId: string) {
     receivedSharesCount,
     lastLoginAudit,
   ] = await Promise.all([
-    prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        isActive: true,
-        createdAt: true,
-        updatedAt: true,
-      },
-    }),
-    prisma.session.count({
-      where: { userId, expiresAt: { gt: now } },
-    }),
-    prisma.document.count({ where: { ownerId: userId } }),
-    prisma.documentShare.count({ where: { ownerId: userId, ...activeShareFilter } }),
-    prisma.documentShare.count({ where: { sharedWithUserId: userId, ...activeShareFilter } }),
-    prisma.auditLog.findFirst({
-      where: { actorId: userId, action: AuditAction.LOGIN },
-      orderBy: { sequence: 'desc' },
-      select: { timestamp: true, metadata: true },
-    }),
+    cols.users.findOne(
+      { _id: userOid },
+      {
+        projection: {
+          name: 1,
+          email: 1,
+          role: 1,
+          isActive: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      }
+    ),
+    cols.sessions.countDocuments({ userId: userOid, expiresAt: { $gt: now } }),
+    cols.documents.countDocuments({ ownerId: userOid }),
+    cols.documentShares.countDocuments({ ownerId: userOid, ...activeShareFilter }),
+    cols.documentShares.countDocuments({ sharedWithUserId: userOid, ...activeShareFilter }),
+    cols.auditLogs.findOne(
+      { actorId: userOid, action: AuditAction.LOGIN },
+      { sort: { sequence: -1 }, projection: { timestamp: 1, metadata: 1 } }
+    ),
   ]);
 
-  const lastLoginMeta = lastLoginAudit?.metadata as Record<string, unknown> | null;
+  const lastLoginMeta = lastLoginAudit?.metadata as Record<string, unknown> | undefined;
 
   return {
-    user,
+    user: user
+      ? {
+          id: user._id.toHexString(),
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          isActive: user.isActive,
+          createdAt: user.createdAt,
+          updatedAt: user.updatedAt,
+        }
+      : null,
     activeSessionsCount,
     profileStats: {
       ownedDocumentsCount,
@@ -289,24 +331,29 @@ export async function getAccountProfileSummary(userId: string) {
 export async function ensureBootstrapAdmin(): Promise<void> {
   if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD) return;
   const email = env.ADMIN_EMAIL.trim().toLowerCase();
-  const existing = await prisma.user.findUnique({ where: { email }, select: { id: true, role: true } });
+  const cols = await getCollections();
+  const existing = await cols.users.findOne({ email }, { projection: { role: 1 } });
+
   if (existing) {
     if (existing.role !== Role.ADMIN) {
-      await prisma.user.update({
-        where: { id: existing.id },
-        data: { role: Role.ADMIN },
-      });
+      await cols.users.updateOne(
+        { _id: existing._id },
+        { $set: { role: Role.ADMIN, updatedAt: new Date() } }
+      );
     }
     return;
   }
 
   const passwordHash = await hashPassword(env.ADMIN_PASSWORD);
-  await prisma.user.create({
-    data: {
-      name: env.ADMIN_NAME ?? 'VaultSecure Security Admin',
-      email,
-      passwordHash,
-      role: Role.ADMIN,
-    },
+  const now = new Date();
+  await cols.users.insertOne({
+    _id: new ObjectId(),
+    name: env.ADMIN_NAME ?? 'VaultSecure Security Admin',
+    email,
+    passwordHash,
+    role: Role.ADMIN,
+    isActive: true,
+    createdAt: now,
+    updatedAt: now,
   });
 }

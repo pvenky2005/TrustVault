@@ -1,10 +1,10 @@
 import { createApp } from './app.js';
+import { disconnectDb } from './config/db.js';
 import { env } from './config/env.js';
-import { prisma } from './config/prisma.js';
-import { ensureBootstrapAdmin } from './services/auth.service.js';
+import { setupMongoDatabase } from './scripts/setupMongo.js';
 
 async function start() {
-  await ensureBootstrapAdmin();
+  await setupMongoDatabase();
 
   const app = createApp();
   const server = app.listen(env.PORT, () => {
@@ -13,7 +13,7 @@ async function start() {
 
   const shutdown = async () => {
     server.close(async () => {
-      await prisma.$disconnect();
+      await disconnectDb();
       process.exit(0);
     });
   };

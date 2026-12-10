@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
+import { ObjectId } from 'mongodb';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { disconnectDb, getCollections, toObjectId } from '../src/config/db.js';
 import { env } from '../src/config/env.js';
-import { prisma } from '../src/config/prisma.js';
-import { ensureBootstrapAdmin } from '../src/services/auth.service.js';
+import { setupMongoDatabase } from '../src/scripts/setupMongo.js';
 import { verifyAuditChain } from '../src/services/audit.service.js';
 import { sha256Hex } from '../src/utils/crypto.js';
 
@@ -70,7 +71,7 @@ describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', ()
   let docAShareForCId: string;
 
   beforeAll(async () => {
-    await ensureBootstrapAdmin();
+    await setupMongoDatabase();
 
     userA = await registerAndLogin({
       name: 'Alice Owner',
@@ -124,7 +125,7 @@ describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', ()
   });
 
   afterAll(async () => {
-    await prisma.$disconnect();
+    await disconnectDb();
   });
 
   it('TEST 1: Private document protection — User B cannot inspect User A private document metadata', async () => {
@@ -240,43 +241,38 @@ describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', ()
     expect(check.status).toBe(200);
   });
 
-  it('TEST 12: Audit integrity — Database trigger rejects UPDATE on existing AuditLog entry', async () => {
-    const latest = await prisma.auditLog.findFirst({ orderBy: { sequence: 'desc' } });
+  it('TEST 12: Audit integrity — Append-only guard rejects UPDATE on existing AuditLog entry', async () => {
+    const cols = await getCollections();
+    const latest = await cols.auditLogs.findOne({}, { sort: { sequence: -1 } });
     expect(latest).not.toBeNull();
 
     await expect(
-      prisma.$executeRaw`UPDATE "AuditLog" SET "action" = 'DELETE' WHERE "id" = ${latest!.id}::uuid`
+      cols.auditLogs.updateOne({ _id: latest!._id }, { $set: { action: 'DELETE' } })
     ).rejects.toThrow(/append-only/i);
   });
 
-  it('TEST 13: Audit deletion — Database trigger rejects DELETE on existing AuditLog entry', async () => {
-    const latest = await prisma.auditLog.findFirst({ orderBy: { sequence: 'desc' } });
+  it('TEST 13: Audit deletion — Append-only guard rejects DELETE on existing AuditLog entry', async () => {
+    const cols = await getCollections();
+    const latest = await cols.auditLogs.findOne({}, { sort: { sequence: -1 } });
     expect(latest).not.toBeNull();
 
-    await expect(
-      prisma.$executeRaw`DELETE FROM "AuditLog" WHERE "id" = ${latest!.id}::uuid`
-    ).rejects.toThrow(/append-only/i);
+    await expect(cols.auditLogs.deleteOne({ _id: latest!._id })).rejects.toThrow(/append-only/i);
   });
 
   it('TEST 14: Audit completeness & hash chain verification — every LOGIN, UPLOAD, SHARE, REVOKE, VIEW, DOWNLOAD produces exactly 1 entry', async () => {
-    const docUploads = await prisma.auditLog.count({
-      where: { documentId: docADownloadId, action: 'UPLOAD' },
-    });
-    const docShares = await prisma.auditLog.count({
-      where: { documentId: docADownloadId, action: 'SHARE' },
-    });
-    const docRevokes = await prisma.auditLog.count({
-      where: { documentId: docADownloadId, action: 'REVOKE' },
-    });
-    const docViews = await prisma.auditLog.count({
-      where: { documentId: docADownloadId, action: 'VIEW' },
-    });
-    const docDownloads = await prisma.auditLog.count({
-      where: { documentId: docADownloadId, action: 'DOWNLOAD' },
-    });
-    const userALogins = await prisma.auditLog.count({
-      where: { actorId: userA.user.id, action: 'LOGIN' },
-    });
+    const cols = await getCollections();
+    const docOid = toObjectId(docADownloadId);
+    const userAOid = toObjectId(userA.user.id);
+
+    const [docUploads, docShares, docRevokes, docViews, docDownloads, userALogins] =
+      await Promise.all([
+        cols.auditLogs.countDocuments({ documentId: docOid, action: 'UPLOAD' }),
+        cols.auditLogs.countDocuments({ documentId: docOid, action: 'SHARE' }),
+        cols.auditLogs.countDocuments({ documentId: docOid, action: 'REVOKE' }),
+        cols.auditLogs.countDocuments({ documentId: docOid, action: 'VIEW' }),
+        cols.auditLogs.countDocuments({ documentId: docOid, action: 'DOWNLOAD' }),
+        cols.auditLogs.countDocuments({ actorId: userAOid, action: 'LOGIN' }),
+      ]);
 
     expect(docUploads).toBe(1);
     expect(docShares).toBe(1);
@@ -316,14 +312,20 @@ describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', ()
     ).toBe(401);
 
     // Expired session in DB is rejected
+    const cols = await getCollections();
     const tempSessionToken = crypto.randomBytes(32).toString('hex');
-    await prisma.session.create({
-      data: {
-        userId: userB.user.id,
-        tokenHash: sha256Hex(tempSessionToken),
-        csrfSecret: 'secret',
-        expiresAt: new Date(Date.now() - 60_000),
-      },
+    const now = new Date();
+    await cols.sessions.insertOne({
+      _id: new ObjectId(),
+      userId: toObjectId(userB.user.id),
+      tokenHash: sha256Hex(tempSessionToken),
+      csrfSecret: 'secret',
+      data: {},
+      ipAddress: null,
+      userAgent: null,
+      expiresAt: new Date(Date.now() - 60_000),
+      createdAt: now,
+      updatedAt: now,
     });
     expect(
       (
@@ -477,7 +479,7 @@ describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', ()
       .send({ recipientUserId: userB.user.id, permission: 'VIEW', expiresAt: pastExpiry });
     expect(badShare.status).toBe(400);
 
-    const shortExpiry = new Date(Date.now() + 350).toISOString();
+    const shortExpiry = new Date(Date.now() + 8000).toISOString();
     const okShare = await userA.agent
       .post(`/api/documents/${docAPrivateId}/shares`)
       .set('X-CSRF-Token', userA.csrfToken)
@@ -487,7 +489,7 @@ describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', ()
     const beforeExpiry = await userB.agent.get(`/api/documents/${docAPrivateId}/preview`);
     expect(beforeExpiry.status).toBe(200);
 
-    await new Promise((r) => setTimeout(r, 450));
+    await new Promise((r) => setTimeout(r, 8200));
 
     const afterExpiry = await userB.agent.get(`/api/documents/${docAPrivateId}/preview`);
     expect(afterExpiry.status).toBe(403);

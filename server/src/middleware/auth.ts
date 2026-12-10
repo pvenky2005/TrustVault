@@ -1,7 +1,6 @@
-import { Role } from '@prisma/client';
 import { NextFunction, Request, Response } from 'express';
+import { getCollections, Role } from '../config/db.js';
 import { env } from '../config/env.js';
-import { prisma } from '../config/prisma.js';
 import {
   deriveSessionCsrfToken,
   sha256Hex,
@@ -54,14 +53,8 @@ export async function attachSession(req: Request, _res: Response, next: NextFunc
     }
 
     const tokenHash = sha256Hex(rawToken);
-    const session = await prisma.session.findUnique({
-      where: { tokenHash },
-      include: {
-        user: {
-          select: { id: true, name: true, email: true, role: true, isActive: true },
-        },
-      },
-    });
+    const cols = await getCollections();
+    const session = await cols.sessions.findOne({ tokenHash });
 
     if (!session) {
       next();
@@ -69,20 +62,36 @@ export async function attachSession(req: Request, _res: Response, next: NextFunc
     }
 
     if (session.expiresAt.getTime() <= Date.now()) {
-      await prisma.session.delete({ where: { id: session.id } }).catch(() => undefined);
+      await cols.sessions.deleteOne({ _id: session._id }).catch(() => undefined);
       next();
       return;
     }
 
-    if (!session.user.isActive) {
-      await prisma.session.deleteMany({ where: { userId: session.user.id } }).catch(() => undefined);
+    const user = await cols.users.findOne(
+      { _id: session.userId },
+      { projection: { name: 1, email: 1, role: 1, isActive: 1 } }
+    );
+
+    if (!user) {
+      next();
+      return;
+    }
+
+    if (!user.isActive) {
+      await cols.sessions.deleteMany({ userId: user._id }).catch(() => undefined);
       next(new ForbiddenError('Account is suspended. Contact an administrator.', 'ACCOUNT_SUSPENDED'));
       return;
     }
 
-    req.user = session.user;
+    req.user = {
+      id: user._id.toHexString(),
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      isActive: user.isActive,
+    };
     req.session = {
-      id: session.id,
+      id: session._id.toHexString(),
       csrfSecret: session.csrfSecret,
       expiresAt: session.expiresAt,
     };

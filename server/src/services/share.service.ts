@@ -1,8 +1,20 @@
-import { AuditAction, SharePermission } from '@prisma/client';
-import { prisma } from '../config/prisma.js';
+import { ObjectId } from 'mongodb';
+import {
+  AuditAction,
+  DocumentShareDoc,
+  getCollections,
+  isValidObjectId,
+  runTransaction,
+  SharePermission,
+  toObjectId,
+} from '../config/db.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors.js';
 import { recordAuditEvent } from './audit.service.js';
 import { authorizeDocumentAccess } from './authorization.service.js';
+
+function escapeRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export async function searchUsersByEmail(params: { requesterId: string; query: string }) {
   const q = params.query.trim().toLowerCase();
@@ -10,43 +22,59 @@ export async function searchUsersByEmail(params: { requesterId: string; query: s
     return [];
   }
 
-  return prisma.user.findMany({
-    where: {
-      id: { not: params.requesterId },
-      isActive: true,
-      email: { contains: q, mode: 'insensitive' },
-    },
-    take: 10,
-    orderBy: { email: 'asc' },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-    },
-  });
+  const cols = await getCollections();
+  const users = await cols.users
+    .find(
+      {
+        _id: { $ne: toObjectId(params.requesterId) },
+        isActive: true,
+        email: { $regex: escapeRegex(q), $options: 'i' },
+      },
+      { projection: { name: 1, email: 1 } }
+    )
+    .sort({ email: 1 })
+    .limit(10)
+    .toArray();
+
+  return users.map((u) => ({
+    id: u._id.toHexString(),
+    name: u.name,
+    email: u.email,
+  }));
 }
 
 export async function listDocumentShares(params: { userId: string; documentId: string }) {
   await authorizeDocumentAccess(params.userId, params.documentId, 'MANAGE');
+  const cols = await getCollections();
+  const shares = await cols.documentShares
+    .find({ documentId: toObjectId(params.documentId) })
+    .sort({ createdAt: -1 })
+    .toArray();
 
-  const shares = await prisma.documentShare.findMany({
-    where: { documentId: params.documentId },
-    orderBy: { createdAt: 'desc' },
-    include: {
-      sharedWithUser: {
-        select: { id: true, name: true, email: true },
-      },
-    },
-  });
+  const recipientIds = Array.from(
+    new Set(shares.map((s) => s.sharedWithUserId.toHexString()))
+  ).map(toObjectId);
+  const recipients = recipientIds.length
+    ? await cols.users
+        .find({ _id: { $in: recipientIds } }, { projection: { name: 1, email: 1 } })
+        .toArray()
+    : [];
+  const recipientMap = new Map(
+    recipients.map((u) => [u._id.toHexString(), { id: u._id.toHexString(), name: u.name, email: u.email }])
+  );
 
   return shares.map((s) => ({
-    id: s.id,
-    documentId: s.documentId,
+    id: s._id.toHexString(),
+    documentId: s.documentId.toHexString(),
     permission: s.permission,
     createdAt: s.createdAt,
     expiresAt: s.expiresAt,
     revokedAt: s.revokedAt,
-    sharedWithUser: s.sharedWithUser,
+    sharedWithUser: recipientMap.get(s.sharedWithUserId.toHexString()) ?? {
+      id: s.sharedWithUserId.toHexString(),
+      name: 'Unknown',
+      email: 'unknown',
+    },
   }));
 }
 
@@ -69,11 +97,17 @@ export async function shareDocument(params: {
   const authz = await authorizeDocumentAccess(params.actorId, params.documentId, 'MANAGE');
   const { document } = authz;
   const expiresAtDate = parseFutureExpiration(params.expiresAt);
+  const cols = await getCollections();
 
-  const recipient = await prisma.user.findUnique({
-    where: { id: params.recipientUserId },
-    select: { id: true, name: true, email: true, isActive: true },
-  });
+  if (!isValidObjectId(params.recipientUserId)) {
+    throw new NotFoundError('Recipient user not found');
+  }
+
+  const recipientOid = toObjectId(params.recipientUserId);
+  const recipient = await cols.users.findOne(
+    { _id: recipientOid },
+    { projection: { name: 1, email: 1, isActive: 1 } }
+  );
 
   if (!recipient) {
     throw new NotFoundError('Recipient user not found');
@@ -83,69 +117,80 @@ export async function shareDocument(params: {
     throw new BadRequestError('Cannot share a document with a suspended account');
   }
 
-  if (recipient.id === document.ownerId) {
+  if (recipient._id.equals(document.ownerId)) {
     throw new BadRequestError('Cannot share a document with its owner');
   }
 
-  const share = await prisma.$transaction(async (tx) => {
-    const existingActive = await tx.documentShare.findFirst({
-      where: {
-        documentId: document.id,
-        sharedWithUserId: recipient.id,
+  const created = await runTransaction(async (txSession) => {
+    const existingActive = await cols.documentShares.findOne(
+      {
+        documentId: document._id,
+        sharedWithUserId: recipient._id,
         revokedAt: null,
       },
-    });
+      { session: txSession }
+    );
 
     if (existingActive) {
       if (!existingActive.expiresAt || existingActive.expiresAt.getTime() > Date.now()) {
         throw new ConflictError('This document is already actively shared with that user');
       }
-      await tx.documentShare.update({
-        where: { id: existingActive.id },
-        data: { revokedAt: existingActive.expiresAt },
-      });
+      await cols.documentShares.updateOne(
+        { _id: existingActive._id },
+        { $set: { revokedAt: existingActive.expiresAt } },
+        { session: txSession }
+      );
     }
 
-    const created = await tx.documentShare.create({
-      data: {
-        documentId: document.id,
-        ownerId: document.ownerId,
-        sharedWithUserId: recipient.id,
-        permission: params.permission,
-        expiresAt: expiresAtDate,
-      },
-      include: {
-        sharedWithUser: {
-          select: { id: true, name: true, email: true },
-        },
-      },
-    });
+    const shareDoc: DocumentShareDoc = {
+      _id: new ObjectId(),
+      documentId: document._id,
+      ownerId: document.ownerId,
+      sharedWithUserId: recipient._id,
+      permission: params.permission,
+      createdAt: new Date(),
+      expiresAt: expiresAtDate,
+      revokedAt: null,
+    };
 
-    await recordAuditEvent(tx, {
+    try {
+      await cols.documentShares.insertOne(shareDoc, { session: txSession });
+    } catch (err) {
+      if ((err as { code?: number })?.code === 11000) {
+        throw new ConflictError('This document is already actively shared with that user');
+      }
+      throw err;
+    }
+
+    await recordAuditEvent(txSession, {
       actorId: params.actorId,
       action: AuditAction.SHARE,
       documentId: document.id,
       metadata: {
         originalFileName: document.originalFileName,
-        shareId: created.id,
-        recipientUserId: recipient.id,
+        shareId: shareDoc._id.toHexString(),
+        recipientUserId: recipient._id.toHexString(),
         recipientEmail: recipient.email,
         permission: params.permission,
         expiresAt: expiresAtDate ? expiresAtDate.toISOString() : null,
       },
     });
 
-    return created;
+    return shareDoc;
   });
 
   return {
-    id: share.id,
-    documentId: share.documentId,
-    permission: share.permission,
-    createdAt: share.createdAt,
-    expiresAt: share.expiresAt,
-    revokedAt: share.revokedAt,
-    sharedWithUser: share.sharedWithUser,
+    id: created._id.toHexString(),
+    documentId: created.documentId.toHexString(),
+    permission: created.permission,
+    createdAt: created.createdAt,
+    expiresAt: created.expiresAt,
+    revokedAt: created.revokedAt,
+    sharedWithUser: {
+      id: recipient._id.toHexString(),
+      name: recipient.name,
+      email: recipient.email,
+    },
   };
 }
 
@@ -158,64 +203,69 @@ export async function updateSharePermission(params: {
 }) {
   const authz = await authorizeDocumentAccess(params.actorId, params.documentId, 'MANAGE');
   const { document } = authz;
+  if (!isValidObjectId(params.shareId)) {
+    throw new NotFoundError('Active share record not found');
+  }
+
   const hasExpiresAt = params.expiresAt !== undefined;
   const expiresAtDate = hasExpiresAt ? parseFutureExpiration(params.expiresAt) : undefined;
+  const cols = await getCollections();
+  const shareOid = toObjectId(params.shareId);
 
-  return prisma.$transaction(async (tx) => {
-    const share = await tx.documentShare.findFirst({
-      where: {
-        id: params.shareId,
-        documentId: document.id,
-        revokedAt: null,
-      },
-      include: {
-        sharedWithUser: {
-          select: { id: true, name: true, email: true },
-        },
-      },
-    });
+  return runTransaction(async (txSession) => {
+    const share = await cols.documentShares.findOne(
+      { _id: shareOid, documentId: document._id, revokedAt: null },
+      { session: txSession }
+    );
 
     if (!share) {
       throw new NotFoundError('Active share record not found');
     }
 
-    const updated = await tx.documentShare.update({
-      where: { id: share.id },
-      data: {
-        permission: params.permission,
-        ...(hasExpiresAt ? { expiresAt: expiresAtDate } : {}),
-      },
-      include: {
-        sharedWithUser: {
-          select: { id: true, name: true, email: true },
+    const updated = await cols.documentShares.findOneAndUpdate(
+      { _id: share._id },
+      {
+        $set: {
+          permission: params.permission,
+          ...(hasExpiresAt ? { expiresAt: expiresAtDate ?? null } : {}),
         },
       },
-    });
+      { session: txSession, returnDocument: 'after' }
+    );
 
-    await recordAuditEvent(tx, {
+    const recipient = await cols.users.findOne(
+      { _id: share.sharedWithUserId },
+      { projection: { name: 1, email: 1 }, session: txSession }
+    );
+
+    await recordAuditEvent(txSession, {
       actorId: params.actorId,
       action: AuditAction.SHARE,
       documentId: document.id,
       metadata: {
         originalFileName: document.originalFileName,
-        shareId: share.id,
-        recipientUserId: share.sharedWithUserId,
-        recipientEmail: share.sharedWithUser.email,
+        shareId: share._id.toHexString(),
+        recipientUserId: share.sharedWithUserId.toHexString(),
+        recipientEmail: recipient?.email ?? 'unknown',
         previousPermission: share.permission,
         newPermission: params.permission,
-        expiresAt: updated.expiresAt ? updated.expiresAt.toISOString() : null,
+        expiresAt: updated?.expiresAt ? updated.expiresAt.toISOString() : null,
         operation: 'PERMISSION_UPDATE',
       },
     });
 
     return {
-      id: updated.id,
-      documentId: updated.documentId,
-      permission: updated.permission,
-      createdAt: updated.createdAt,
-      expiresAt: updated.expiresAt,
-      revokedAt: updated.revokedAt,
-      sharedWithUser: updated.sharedWithUser,
+      id: share._id.toHexString(),
+      documentId: share.documentId.toHexString(),
+      permission: updated!.permission,
+      createdAt: share.createdAt,
+      expiresAt: updated!.expiresAt,
+      revokedAt: updated!.revokedAt,
+      sharedWithUser: {
+        id: share.sharedWithUserId.toHexString(),
+        name: recipient?.name ?? 'Unknown',
+        email: recipient?.email ?? 'unknown',
+      },
     };
   });
 }
@@ -227,19 +277,18 @@ export async function revokeDocumentShare(params: {
 }) {
   const authz = await authorizeDocumentAccess(params.actorId, params.documentId, 'MANAGE');
   const { document } = authz;
+  if (!isValidObjectId(params.shareId)) {
+    throw new NotFoundError('Share record not found');
+  }
 
-  return prisma.$transaction(async (tx) => {
-    const share = await tx.documentShare.findFirst({
-      where: {
-        id: params.shareId,
-        documentId: document.id,
-      },
-      include: {
-        sharedWithUser: {
-          select: { id: true, name: true, email: true },
-        },
-      },
-    });
+  const cols = await getCollections();
+  const shareOid = toObjectId(params.shareId);
+
+  return runTransaction(async (txSession) => {
+    const share = await cols.documentShares.findOne(
+      { _id: shareOid, documentId: document._id },
+      { session: txSession }
+    );
 
     if (!share) {
       throw new NotFoundError('Share record not found');
@@ -249,37 +298,43 @@ export async function revokeDocumentShare(params: {
       throw new ConflictError('Access for this share has already been revoked');
     }
 
-    const revoked = await tx.documentShare.update({
-      where: { id: share.id },
-      data: { revokedAt: new Date() },
-      include: {
-        sharedWithUser: {
-          select: { id: true, name: true, email: true },
-        },
-      },
-    });
+    const revokedAt = new Date();
+    await cols.documentShares.updateOne(
+      { _id: share._id },
+      { $set: { revokedAt } },
+      { session: txSession }
+    );
 
-    await recordAuditEvent(tx, {
+    const recipient = await cols.users.findOne(
+      { _id: share.sharedWithUserId },
+      { projection: { name: 1, email: 1 }, session: txSession }
+    );
+
+    await recordAuditEvent(txSession, {
       actorId: params.actorId,
       action: AuditAction.REVOKE,
       documentId: document.id,
       metadata: {
         originalFileName: document.originalFileName,
-        shareId: share.id,
-        recipientUserId: share.sharedWithUserId,
-        recipientEmail: share.sharedWithUser.email,
+        shareId: share._id.toHexString(),
+        recipientUserId: share.sharedWithUserId.toHexString(),
+        recipientEmail: recipient?.email ?? 'unknown',
         previousPermission: share.permission,
       },
     });
 
     return {
-      id: revoked.id,
-      documentId: revoked.documentId,
-      permission: revoked.permission,
-      createdAt: revoked.createdAt,
-      expiresAt: revoked.expiresAt,
-      revokedAt: revoked.revokedAt,
-      sharedWithUser: revoked.sharedWithUser,
+      id: share._id.toHexString(),
+      documentId: share.documentId.toHexString(),
+      permission: share.permission,
+      createdAt: share.createdAt,
+      expiresAt: share.expiresAt,
+      revokedAt,
+      sharedWithUser: {
+        id: share.sharedWithUserId.toHexString(),
+        name: recipient?.name ?? 'Unknown',
+        email: recipient?.email ?? 'unknown',
+      },
     };
   });
 }
@@ -290,43 +345,40 @@ export async function revokeAllDocumentShares(params: {
 }) {
   const authz = await authorizeDocumentAccess(params.actorId, params.documentId, 'MANAGE');
   const { document } = authz;
+  const cols = await getCollections();
 
-  return prisma.$transaction(async (tx) => {
-    const activeShares = await tx.documentShare.findMany({
-      where: {
-        documentId: document.id,
-        revokedAt: null,
-      },
-      include: {
-        sharedWithUser: {
-          select: { id: true, email: true },
-        },
-      },
-    });
+  return runTransaction(async (txSession) => {
+    const activeShares = await cols.documentShares
+      .find({ documentId: document._id, revokedAt: null }, { session: txSession })
+      .toArray();
 
     if (activeShares.length === 0) {
       return { revokedCount: 0 };
     }
 
     const revokedAt = new Date();
-    await tx.documentShare.updateMany({
-      where: {
-        id: { in: activeShares.map((s) => s.id) },
-        revokedAt: null,
-      },
-      data: { revokedAt },
-    });
+    await cols.documentShares.updateMany(
+      { _id: { $in: activeShares.map((s) => s._id) }, revokedAt: null },
+      { $set: { revokedAt } },
+      { session: txSession }
+    );
+
+    const recipientIds = activeShares.map((s) => s.sharedWithUserId);
+    const recipients = await cols.users
+      .find({ _id: { $in: recipientIds } }, { projection: { email: 1 }, session: txSession })
+      .toArray();
+    const emailMap = new Map(recipients.map((u) => [u._id.toHexString(), u.email]));
 
     for (const share of activeShares) {
-      await recordAuditEvent(tx, {
+      await recordAuditEvent(txSession, {
         actorId: params.actorId,
         action: AuditAction.REVOKE,
         documentId: document.id,
         metadata: {
           originalFileName: document.originalFileName,
-          shareId: share.id,
-          recipientUserId: share.sharedWithUserId,
-          recipientEmail: share.sharedWithUser.email,
+          shareId: share._id.toHexString(),
+          recipientUserId: share.sharedWithUserId.toHexString(),
+          recipientEmail: emailMap.get(share.sharedWithUserId.toHexString()) ?? 'unknown',
           previousPermission: share.permission,
           bulkRevoke: true,
         },
