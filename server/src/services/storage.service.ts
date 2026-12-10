@@ -77,9 +77,6 @@ class LocalPrivateStorageProvider implements StorageProvider {
   private readonly rootDir: string;
 
   constructor() {
-    if (env.isProd) {
-      throw new Error('LocalPrivateStorageProvider cannot be used in production');
-    }
     this.rootDir = path.resolve(process.cwd(), '.local-storage');
   }
 
