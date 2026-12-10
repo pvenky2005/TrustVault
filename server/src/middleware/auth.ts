@@ -6,6 +6,7 @@ import {
   sha256Hex,
   timingSafeEqualHex,
   verifyPreAuthCsrfCookie,
+  verifyPreAuthCsrfToken,
 } from '../utils/crypto.js';
 import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 
@@ -152,7 +153,10 @@ export function csrfProtection(req: Request, _res: Response, next: NextFunction)
   }
 
   const preAuthCookie = req.cookies?.[CSRF_COOKIE_NAME];
-  if (!verifyPreAuthCsrfCookie(preAuthCookie, headerToken)) {
+  if (
+    !verifyPreAuthCsrfToken(headerToken) &&
+    !verifyPreAuthCsrfCookie(preAuthCookie, headerToken)
+  ) {
     next(new ForbiddenError('Invalid CSRF token', 'CSRF_INVALID'));
     return;
   }

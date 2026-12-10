@@ -25,7 +25,7 @@ export const corsMiddleware = cors({
       callback(null, true);
       return;
     }
-    callback(new Error('CORS origin not allowed'));
+    callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],

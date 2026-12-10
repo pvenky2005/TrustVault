@@ -14,9 +14,8 @@ import {
 } from '../services/auth.service.js';
 import { uuidParamSchema } from '../validators/document.validators.js';
 import {
+  createPreAuthCsrfToken,
   deriveSessionCsrfToken,
-  generateRandomToken,
-  signPreAuthCsrfNonce,
 } from '../utils/crypto.js';
 import {
   changePasswordSchema,
@@ -32,10 +31,8 @@ export function getCsrfTokenHandler(req: Request, res: Response): void {
     return;
   }
 
-  const nonce = generateRandomToken(32);
-  const signedCookie = signPreAuthCsrfNonce(nonce);
-  res.cookie(CSRF_COOKIE_NAME, signedCookie, getSessionCookieOptions(60 * 60 * 1000));
-  res.json({ csrfToken: nonce });
+  const csrfToken = createPreAuthCsrfToken();
+  res.json({ csrfToken });
 }
 
 export async function registerHandler(req: Request, res: Response): Promise<void> {

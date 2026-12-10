@@ -45,6 +45,27 @@ export function deriveSessionCsrfToken(sessionId: string, csrfSecret: string): s
   return hmacSha256Hex(env.SESSION_SECRET, `session:${sessionId}:${csrfSecret}`);
 }
 
+export function createPreAuthCsrfToken(): string {
+  const nonce = generateRandomToken(16);
+  const ts = Date.now().toString(36);
+  const sig = hmacSha256Hex(env.SESSION_SECRET, `preauth:${nonce}:${ts}`);
+  return `${nonce}.${ts}.${sig}`;
+}
+
+export function verifyPreAuthCsrfToken(headerToken: string | undefined): boolean {
+  if (!headerToken) return false;
+  const parts = headerToken.split('.');
+  if (parts.length !== 3) return false;
+  const [nonce, ts, sig] = parts;
+  if (!nonce || !ts || !sig) return false;
+  const issuedAt = Number.parseInt(ts, 36);
+  if (Number.isNaN(issuedAt) || Date.now() - issuedAt > 2 * 60 * 60 * 1000) {
+    return false;
+  }
+  const expectedSig = hmacSha256Hex(env.SESSION_SECRET, `preauth:${nonce}:${ts}`);
+  return timingSafeEqualHex(sig, expectedSig);
+}
+
 export function signPreAuthCsrfNonce(nonce: string): string {
   const sig = hmacSha256Hex(env.SESSION_SECRET, `preauth:${nonce}`);
   return `${nonce}.${sig}`;
