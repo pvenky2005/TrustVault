@@ -3,11 +3,6 @@ import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 function resolveApiBaseUrl(): string {
   const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
   if (!raw) {
-    if (import.meta.env.PROD) {
-      console.error(
-        'VITE_API_URL is not configured. Set VITE_API_URL=https://<your-render-service>.onrender.com/api in Vercel Environment Variables and redeploy.'
-      );
-    }
     return '/api';
   }
   if (/^https?:\/\//i.test(raw) && !raw.endsWith('/api')) {
