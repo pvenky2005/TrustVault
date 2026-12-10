@@ -1,6 +1,22 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
+function resolveApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) {
+    if (import.meta.env.PROD) {
+      console.error(
+        'VITE_API_URL is not configured. Set VITE_API_URL=https://<your-render-service>.onrender.com/api in Vercel Environment Variables and redeploy.'
+      );
+    }
+    return '/api';
+  }
+  if (/^https?:\/\//i.test(raw) && !raw.endsWith('/api')) {
+    return `${raw}/api`;
+  }
+  return raw;
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 
 // In-memory CSRF token only — never stored in localStorage or sessionStorage
 let inMemoryCsrfToken: string | null = null;
@@ -65,6 +81,9 @@ api.interceptors.response.use(
 
 export function getApiErrorMessage(err: unknown, fallback = 'Something went wrong'): string {
   if (axios.isAxiosError(err)) {
+    if (err.response?.status === 405) {
+      return 'API request hit the static frontend (405). Set VITE_API_URL in Vercel to your Render backend URL (e.g. https://your-api.onrender.com/api) and redeploy.';
+    }
     const data = err.response?.data as {
       error?: { message?: string; details?: Array<{ message: string }> };
     } | undefined;

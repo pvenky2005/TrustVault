@@ -55,7 +55,7 @@ if (data.STORAGE_PROVIDER === 'r2') {
 }
 
 export const allowedOrigins = data.CLIENT_ORIGIN.split(',')
-  .map((o) => o.trim())
+  .map((o) => o.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
 export const env = {
