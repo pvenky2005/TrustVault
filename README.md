@@ -1,4 +1,4 @@
-# TrustVault
+# VaultSecure
 
 > **"Your Documents. Your Control. Your Trust."**  
 > Security-first document sharing platform featuring strict server-side Role-Based Access Control (RBAC), immediate access revocation, private object storage, and tamper-evident SHA-256 hash-chained audit logging.
@@ -7,8 +7,8 @@
 
 ## Links & Screenshots
 
-- **Live Deployment URL**: `https://trustvault-placeholder.vercel.app` *(update after Vercel + Render deployment)*
-- **Backend API Health URL**: `https://trustvault-api-placeholder.onrender.com/api/health`
+- **Live Deployment URL**: `https://vaultsecure-placeholder.vercel.app` *(update after Vercel + Render deployment)*
+- **Backend API Health URL**: `https://vaultsecure-api-placeholder.onrender.com/api/health`
 - **GitHub Repository URL**: https://github.com/pvenky2005/TrustVault
 
 ### Screenshots

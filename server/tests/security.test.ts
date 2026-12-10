@@ -12,7 +12,7 @@ const app = createApp();
 const runId = crypto.randomBytes(4).toString('hex');
 
 const VALID_PDF_BUFFER = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n');
-const VALID_TXT_BUFFER = Buffer.from('TrustVault confidential security specification.\n');
+const VALID_TXT_BUFFER = Buffer.from('VaultSecure confidential security specification.\n');
 
 async function getCsrf(agent: ReturnType<typeof request.agent>): Promise<string> {
   const res = await agent.get('/api/auth/csrf');
@@ -55,8 +55,8 @@ async function registerAndLogin(params: {
   };
 }
 
-describe('TrustVault Adversarial Security Suite (Tests 1–18 + Hardening)', () => {
-  const strongPassword = 'TrustVault!StrongPassword#2026';
+describe('VaultSecure Adversarial Security Suite (Tests 1–18 + Hardening)', () => {
+  const strongPassword = 'VaultSecure!StrongPassword#2026';
 
   let userA: Awaited<ReturnType<typeof registerAndLogin>>;
   let userB: Awaited<ReturnType<typeof registerAndLogin>>;
@@ -74,17 +74,17 @@ describe('TrustVault Adversarial Security Suite (Tests 1–18 + Hardening)', () 
 
     userA = await registerAndLogin({
       name: 'Alice Owner',
-      email: `alice.${runId}@trustvault.test`,
+      email: `alice.${runId}@vaultsecure.test`,
       password: strongPassword,
     });
     userB = await registerAndLogin({
       name: 'Bob Recipient',
-      email: `bob.${runId}@trustvault.test`,
+      email: `bob.${runId}@vaultsecure.test`,
       password: strongPassword,
     });
     userC = await registerAndLogin({
       name: 'Charlie Collaborator',
-      email: `charlie.${runId}@trustvault.test`,
+      email: `charlie.${runId}@vaultsecure.test`,
       password: strongPassword,
     });
 
@@ -347,7 +347,7 @@ describe('TrustVault Adversarial Security Suite (Tests 1–18 + Hardening)', () 
       .set('X-CSRF-Token', anonCsrf)
       .send({
         name: 'Attacker',
-        email: `attacker.${runId}@trustvault.test`,
+        email: `attacker.${runId}@vaultsecure.test`,
         password: strongPassword,
         confirmPassword: strongPassword,
         role: 'ADMIN',

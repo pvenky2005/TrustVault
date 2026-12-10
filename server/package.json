@@ -1,8 +1,8 @@
 {
-  "name": "trustvault-server",
+  "name": "vaultsecure-server",
   "version": "1.0.0",
   "private": true,
-  "description": "TrustVault secure backend API with RBAC, private R2 storage, and tamper-evident audit logging",
+  "description": "VaultSecure backend API with RBAC, private R2 storage, and tamper-evident audit logging",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",

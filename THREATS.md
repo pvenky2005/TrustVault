@@ -1,7 +1,7 @@
-# TrustVault Threat Model & Security Analysis (`THREATS.md`)
+# VaultSecure Threat Model & Security Analysis (`THREATS.md`)
 
 > **"Your Documents. Your Control. Your Trust."**  
-> This document analyzes 15 security threat classes against **TrustVault**, maps each to the exact implemented controls and automated tests, and explicitly documents remaining trust assumptions and limitations.
+> This document analyzes 15 security threat classes against **VaultSecure**, maps each to the exact implemented controls and automated tests, and explicitly documents remaining trust assumptions and limitations.
 
 ---
 
@@ -10,7 +10,7 @@
 - **Potential impact**: Arbitrary read, download, modification, sharing, or deletion of private confidential documents belonging to other users.
 - **Security control implemented**: Every document and share route invokes the centralized `authorizeDocumentAccess(userId, documentId, requiredAction)` service, which queries PostgreSQL directly using the authenticated server-side session's `req.user.id` and validates UUID format, ownership, admin role, or an active non-revoked share. Request body fields like `ownerId` are rejected via Zod `.strict()` schemas.
 - **Relevant backend implementation**: `server/src/services/authorization.service.ts` (`authorizeDocumentAccess`), `server/src/services/document.service.ts`, `server/src/services/share.service.ts`, `server/src/validators/document.validators.ts`.
-- **Automated test proving the protection**: `TEST 1`, `TEST 2`, `TEST 9`, `TEST 10`, `TEST 11`, `TEST 15` in `server/tests/security.test.ts`; E2E direct URL check in `e2e/trustvault.spec.ts`.
+- **Automated test proving the protection**: `TEST 1`, `TEST 2`, `TEST 9`, `TEST 10`, `TEST 11`, `TEST 15` in `server/tests/security.test.ts`; E2E direct URL check in `e2e/vaultsecure.spec.ts`.
 - **Remaining limitations**: UUID v4 document identifiers do not provide confidentiality on their own (and we do not rely on them as a secret), so authorization must always execute on every request; if a bug omits `authorizeDocumentAccess` on a future endpoint, IDOR would reappear. Code review and route-level integration tests mitigate regression.
 
 ## 2. Unauthorized Document Downloads
@@ -21,8 +21,8 @@
   2. Files are stored in a private Cloudflare R2 bucket (or isolated `.local-storage/` in dev/test) with zero public URLs and no static file serving; all bytes stream exclusively through the backend.
   3. Frontend hiding of the Download button is purely UX; enforcement is strictly server-side.
 - **Relevant backend implementation**: `server/src/services/authorization.service.ts`, `server/src/services/document.service.ts` (`streamAuthorizedDocument`), `server/src/controllers/document.controller.ts` (`downloadDocumentHandler`), `server/src/services/storage.service.ts`.
-- **Automated test proving the protection**: `TEST 3`, `TEST 5`, `TEST 6` in `server/tests/security.test.ts`; `VIEW` UI check in `e2e/trustvault.spec.ts`.
-- **Remaining limitations**: Any client capable of previewing a document in a browser (`VIEW` permission) inherently receives the rendered bytes/pixels over the network (`preview` endpoint) and could screenshot or inspect browser network responses. TrustVault prevents unauthorized `download` endpoint access and `Content-Disposition: attachment` delivery, not endpoint-device screen capture.
+- **Automated test proving the protection**: `TEST 3`, `TEST 5`, `TEST 6` in `server/tests/security.test.ts`; `VIEW` UI check in `e2e/vaultsecure.spec.ts`.
+- **Remaining limitations**: Any client capable of previewing a document in a browser (`VIEW` permission) inherently receives the rendered bytes/pixels over the network (`preview` endpoint) and could screenshot or inspect browser network responses. VaultSecure prevents unauthorized `download` endpoint access and `Content-Disposition: attachment` delivery, not endpoint-device screen capture.
 
 ## 3. Permission Escalation
 - **Threat description**: An ordinary user attempts to register as `ADMIN`, tamper with share permissions, or elevate their `VIEW` share to `DOWNLOAD`.
@@ -38,9 +38,9 @@
 ## 4. Revoked-Access Reuse
 - **Threat description**: After an owner revokes access, a previously authorized recipient replays old API URLs (`/api/documents/:id/preview`, `/api/documents/:id/download`), cached tokens, or old share links.
 - **Potential impact**: Continued unauthorized access after trust has been withdrawn.
-- **Security control implemented**: TrustVault issues zero long-lived signed R2 URLs, uses zero JWT permission claims, and performs zero authorization caching. Every request executes a fresh PostgreSQL query requiring `revokedAt: null`, and responses include `Cache-Control: no-store, no-cache, must-revalidate, private`.
+- **Security control implemented**: VaultSecure issues zero long-lived signed R2 URLs, uses zero JWT permission claims, and performs zero authorization caching. Every request executes a fresh PostgreSQL query requiring `revokedAt: null`, and responses include `Cache-Control: no-store, no-cache, must-revalidate, private`.
 - **Relevant backend implementation**: `server/src/services/share.service.ts` (`revokeDocumentShare`), `server/src/services/authorization.service.ts`, `server/src/controllers/document.controller.ts`.
-- **Automated test proving the protection**: `TEST 7`, `TEST 8`, `TEST 18` in `server/tests/security.test.ts`; revocation + reload check in `e2e/trustvault.spec.ts`.
+- **Automated test proving the protection**: `TEST 7`, `TEST 8`, `TEST 18` in `server/tests/security.test.ts`; revocation + reload check in `e2e/vaultsecure.spec.ts`.
 - **Remaining limitations**: Files already downloaded before revocation or bytes already delivered to the client's device/browser memory cannot be remotely deleted or recalled. Additionally, an HTTP stream that began *before* revocation committed may finish transferring its already-authorized response.
 
 ## 5. Session Hijacking
@@ -97,7 +97,7 @@
   4. Storage key is a random UUID (`documents/<uuid>`), completely decoupled from the user-supplied filename.
 - **Relevant backend implementation**: `server/src/middleware/upload.ts`, `server/src/utils/fileValidation.ts`, `server/src/services/document.service.ts`.
 - **Automated test proving the protection**: Hardening test verifying `malware.pdf` (MZ executable header) and `xss.html` are rejected with HTTP `400` in `server/tests/security.test.ts`.
-- **Remaining limitations**: TrustVault validates file headers/signatures rather than running an external antivirus/CDR (Content Disarm & Reconstruction) engine; malicious macros inside valid `.doc`/`.docx` or PDF JavaScript exploits cannot be detected by magic bytes alone.
+- **Remaining limitations**: VaultSecure validates file headers/signatures rather than running an external antivirus/CDR (Content Disarm & Reconstruction) engine; malicious macros inside valid `.doc`/`.docx` or PDF JavaScript exploits cannot be detected by magic bytes alone.
 
 ## 10. Path Traversal
 - **Threat description**: Attacker submits filenames such as `../../etc/passwd.txt` or `..\secret.txt` aiming to read/overwrite arbitrary server filesystem paths or escape storage directories.
@@ -143,7 +143,7 @@
 - **Potential impact**: Cross-tenant metadata disclosure and administrative compromise.
 - **Security control implemented**: All `/api/admin/*` routes are guarded on the backend by `requireAuth` followed by `requireAdmin` (`req.user.role === Role.ADMIN`), returning HTTP `403` to ordinary users. Mutating admin actions (`POST /api/admin/users/:id/suspend` and `/activate`) require `csrfProtection`, prevent self-suspension, revoke active sessions atomically, and record `ACCOUNT_SUSPEND`/`ACCOUNT_ACTIVATE` audit entries. Frontend `AdminRoute` is strictly UX convenience.
 - **Relevant backend implementation**: `server/src/middleware/auth.ts` (`requireAdmin`), `server/src/routes/admin.routes.ts`, `server/src/services/admin.service.ts`.
-- **Automated test proving the protection**: `TEST 17` and `Enhancement 4` in `server/tests/security.test.ts`; `/admin` redirect test in `e2e/trustvault.spec.ts`.
+- **Automated test proving the protection**: `TEST 17` and `Enhancement 4` in `server/tests/security.test.ts`; `/admin` redirect test in `e2e/vaultsecure.spec.ts`.
 - **Remaining limitations**: Admins can read system-wide document metadata and suspend accounts; ensuring admin credentials are rotated and protected via environment secrets is critical.
 
 ## 14. Information Leakage

@@ -30,14 +30,14 @@ export function createApp() {
       await prisma.$queryRaw`SELECT 1`;
       res.json({
         status: 'ok',
-        service: 'trustvault-api',
+        service: 'vaultsecure-api',
         storageProvider: env.STORAGE_PROVIDER,
         timestamp: new Date().toISOString(),
       });
     } catch {
       res.status(503).json({
         status: 'degraded',
-        service: 'trustvault-api',
+        service: 'vaultsecure-api',
       });
     }
   });

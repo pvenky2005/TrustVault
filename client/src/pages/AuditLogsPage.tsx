@@ -97,7 +97,7 @@ export function AuditLogsPage() {
       const url = URL.createObjectURL(res.data);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `trustvault-audit.${format}`;
+      a.download = `vaultsecure-audit.${format}`;
       document.body.appendChild(a);
       a.click();
       a.remove();

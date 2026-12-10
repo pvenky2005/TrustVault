@@ -56,7 +56,7 @@ export function DashboardLayout({
               <Shield className="h-4 w-4" />
             </div>
             <div>
-              <p className="text-base font-bold tracking-tight text-white">TrustVault</p>
+              <p className="text-base font-bold tracking-tight text-white">VaultSecure</p>
               <p className="text-[10px] text-indigo-300 uppercase tracking-wider">Security Vault</p>
             </div>
           </Link>

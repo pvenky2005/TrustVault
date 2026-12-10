@@ -43,7 +43,7 @@ export function LandingPage() {
               Your Documents. Your Control. Your Trust.
             </h1>
             <p className="mt-5 text-base text-slate-600 sm:text-lg leading-relaxed">
-              TrustVault enforces owner-controlled document sharing, strict server-side VIEW vs.
+              VaultSecure enforces owner-controlled document sharing, strict server-side VIEW vs.
               DOWNLOAD permissions, instant revocation, and cryptographically verifiable audit logs.
             </p>
             <div className="mt-8 flex flex-wrap items-center justify-center gap-4">

@@ -54,7 +54,7 @@ export function RegisterPage() {
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-950 text-white">
               <Shield className="h-5 w-5" />
             </div>
-            <h1 className="text-xl font-bold text-indigo-950">Create TrustVault Account</h1>
+            <h1 className="text-xl font-bold text-indigo-950">Create VaultSecure Account</h1>
           </div>
           <p className="text-xs text-slate-500 mb-6">
             Public registration provisions a standard User account with private document ownership.

@@ -354,7 +354,7 @@ export async function exportAuditLogs(params: {
   if (params.format === 'json') {
     return {
       contentType: 'application/json; charset=utf-8',
-      filename: `trustvault-audit-${new Date().toISOString().slice(0, 10)}.json`,
+      filename: `vaultsecure-audit-${new Date().toISOString().slice(0, 10)}.json`,
       body: JSON.stringify(
         {
           exportedAt: new Date().toISOString(),
@@ -400,7 +400,7 @@ export async function exportAuditLogs(params: {
 
   return {
     contentType: 'text/csv; charset=utf-8',
-    filename: `trustvault-audit-${new Date().toISOString().slice(0, 10)}.csv`,
+    filename: `vaultsecure-audit-${new Date().toISOString().slice(0, 10)}.csv`,
     body: [header, ...lines].join('\n'),
   };
 }

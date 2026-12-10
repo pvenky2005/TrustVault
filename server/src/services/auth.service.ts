@@ -303,7 +303,7 @@ export async function ensureBootstrapAdmin(): Promise<void> {
   const passwordHash = await hashPassword(env.ADMIN_PASSWORD);
   await prisma.user.create({
     data: {
-      name: env.ADMIN_NAME ?? 'TrustVault Security Admin',
+      name: env.ADMIN_NAME ?? 'VaultSecure Security Admin',
       email,
       passwordHash,
       role: Role.ADMIN,

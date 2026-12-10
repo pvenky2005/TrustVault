@@ -15,7 +15,7 @@ export function PublicLayout({ children }: { children: ReactNode }) {
               <Shield className="h-5 w-5" />
             </div>
             <div>
-              <span className="text-lg font-bold tracking-tight text-indigo-950">TrustVault</span>
+              <span className="text-lg font-bold tracking-tight text-indigo-950">VaultSecure</span>
             </div>
           </Link>
 
@@ -51,7 +51,7 @@ export function PublicLayout({ children }: { children: ReactNode }) {
 
       <footer className="border-t border-slate-200 bg-slate-50 py-6">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 text-xs text-slate-500 sm:flex-row sm:px-6">
-          <span>TrustVault — Your Documents. Your Control. Your Trust.</span>
+          <span>VaultSecure — Your Documents. Your Control. Your Trust.</span>
           <span>Server-Enforced RBAC · Private Object Storage · Append-Only Audit Chain</span>
         </div>
       </footer>

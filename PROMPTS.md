@@ -78,3 +78,10 @@ This document records the real, honest history of AI-assisted design, code gener
    - **Bug Caught During Implementation**: In `server/src/services/admin.service.ts`, an edit initially replaced the signature line of `listAllDocuments` while inserting `setUserActiveStatus`; caught immediately and restored before typechecking.
 4. **Scoped Audit Export & CI**:
    - Added `GET /api/audit/export?format=json|csv` (reusing shared `buildAuditScopeWhere` and escaping CSV spreadsheet formula prefixes `=+-@`), `npm --prefix server run audit:verify` CLI, and `.github/workflows/ci.yml`.
+
+---
+
+## Rebrand: TrustVault → VaultSecure
+
+- Renamed application branding, package names (`vaultsecure-monorepo`, `vaultsecure-server`, `vaultsecure-client`), health-check service ID (`vaultsecure-api`), audit export filenames (`vaultsecure-audit-*`), CI workflow, tests, and documentation to **VaultSecure**.
+- Preserved `GENESIS_HASH` input (`TRUSTVAULT_AUDIT_GENESIS_V1`) in `server/src/services/audit.service.ts` to maintain backward hash-chain compatibility with existing PostgreSQL `AuditLog` entries.

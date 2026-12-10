@@ -3,12 +3,12 @@ import { expect, test } from '@playwright/test';
 const runSuffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 const password = 'Playwright!Strong#Password2026';
 
-test.describe('TrustVault End-to-End Security & Sharing Flow', () => {
+test.describe('VaultSecure End-to-End Security & Sharing Flow', () => {
   test('Full lifecycle: Register -> Upload -> Share VIEW -> Preview -> Immediate Revoke -> Audit Verification -> Admin Guard', async ({
     browser,
   }) => {
-    const aliceEmail = `e2e.alice.${runSuffix}@trustvault.test`;
-    const bobEmail = `e2e.bob.${runSuffix}@trustvault.test`;
+    const aliceEmail = `e2e.alice.${runSuffix}@vaultsecure.test`;
+    const bobEmail = `e2e.bob.${runSuffix}@vaultsecure.test`;
 
     const aliceCtx = await browser.newContext();
     const bobCtx = await browser.newContext();
@@ -51,7 +51,7 @@ test.describe('TrustVault End-to-End Security & Sharing Flow', () => {
 
     // 3. Alice uploads a private document
     await alicePage.goto('/upload');
-    const fileContent = `TrustVault E2E Secret Brief ${runSuffix}`;
+    const fileContent = `VaultSecure E2E Secret Brief ${runSuffix}`;
     await alicePage.locator('#file-upload').setInputFiles({
       name: `e2e-brief-${runSuffix}.txt`,
       mimeType: 'text/plain',

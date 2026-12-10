@@ -1,4 +1,4 @@
-name: TrustVault Security & E2E CI
+name: VaultSecure Security & E2E CI
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: trustvault_ci
+          POSTGRES_DB: vaultsecure_ci
         ports:
           - 5432:5432
         options: >-
@@ -30,14 +30,14 @@ jobs:
       PORT: 4000
       TRUST_PROXY: 1
       CLIENT_ORIGIN: http://localhost:5173
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/trustvault_ci?schema=public
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/vaultsecure_ci?schema=public
       SESSION_SECRET: ci-super-secret-key-at-least-32-characters-long
       SESSION_TTL_HOURS: 24
       COOKIE_NAME: tv_session
       COOKIE_SAME_SITE: lax
       COOKIE_SECURE: false
-      ADMIN_NAME: TrustVault CI Admin
-      ADMIN_EMAIL: admin@trustvault.ci
+      ADMIN_NAME: VaultSecure CI Admin
+      ADMIN_EMAIL: admin@vaultsecure.ci
       ADMIN_PASSWORD: CiAdmin!Strong#Password2026
       STORAGE_PROVIDER: local
 

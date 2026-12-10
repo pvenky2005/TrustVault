@@ -8,7 +8,7 @@ async function start() {
 
   const app = createApp();
   const server = app.listen(env.PORT, () => {
-    console.log(`TrustVault API listening on port ${env.PORT} (${env.NODE_ENV})`);
+    console.log(`VaultSecure API listening on port ${env.PORT} (${env.NODE_ENV})`);
   });
 
   const shutdown = async () => {
@@ -23,6 +23,6 @@ async function start() {
 }
 
 start().catch((err) => {
-  console.error('Failed to start TrustVault server:', err);
+  console.error('Failed to start VaultSecure server:', err);
   process.exit(1);
 });
